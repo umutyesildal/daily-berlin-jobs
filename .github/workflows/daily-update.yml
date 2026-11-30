@@ -9,7 +9,7 @@ on:
         required: false
         default: "24"
   schedule:
-    - cron: "17 8 * * *"
+    - cron: "17 5,10,15,18 * * *"
 
 concurrency:
   group: daily-berlin-jobs-update
@@ -62,7 +62,7 @@ jobs:
           with PostgresJobStorage().connect() as connection, connection.cursor() as cursor:
               cursor.execute(
                   "SELECT EXISTS (SELECT 1 FROM crawl_runs "
-                  "WHERE status = 'succeeded' AND finished_at > now() - interval '12 hours')"
+                  "WHERE status = 'succeeded' AND finished_at > now() - interval '5 hours')"
               )
               print(str(cursor.fetchone()[0]).lower())
           PY
