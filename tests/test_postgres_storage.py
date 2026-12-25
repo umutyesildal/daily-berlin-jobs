@@ -77,16 +77,18 @@ class DisableCompanySuggestionTests(unittest.TestCase):
 
     def test_disable_uses_the_approved_source_not_the_edited_issue_body(self):
         cursor = MagicMock()
-        cursor.fetchone.return_value = (
-            "Approved Co",
-            "https://approved.example",
-            "https://boards.greenhouse.io/approved",
-            "greenhouse",
-            "https://approved.example/berlin",
-            "approved notes",
-            datetime(2026, 1, 1),
-        )
-        cursor.fetchall.return_value = [(11,)]
+        cursor.fetchone.side_effect = [
+            (
+                "Approved Co",
+                "https://approved.example",
+                "https://boards.greenhouse.io/approved",
+                "greenhouse",
+                "https://approved.example/berlin",
+                "approved notes",
+                datetime(2026, 1, 1),
+            ),
+            (11,),
+        ]
         storage = self._storage_with_cursor(cursor)
         edited = {
             "name": "Unrelated Co",
@@ -110,6 +112,8 @@ class DisableCompanySuggestionTests(unittest.TestCase):
         self.assertIn("https://boards.greenhouse.io/approved", str(cursor.execute.call_args_list))
         self.assertNotIn("https://boards.greenhouse.io/unrelated", str(cursor.execute.call_args_list))
         self.assertIn("UPDATE career_sources", executed)
+        self.assertIn("company_id = %s", executed)
+        self.assertNotIn("RETURNING company_id", executed)
         self.assertEqual(record.call_args.args[0]["career_page"], "https://boards.greenhouse.io/approved")
         self.assertEqual(record.call_args.args[0]["name"], "Approved Co")
 

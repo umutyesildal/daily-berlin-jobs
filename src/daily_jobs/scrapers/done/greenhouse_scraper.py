@@ -3,6 +3,7 @@ Greenhouse ATS Scraper - API-based
 Scrapes job listings from Greenhouse API
 """
 
+import re
 import requests
 import logging
 from typing import List, Dict
@@ -10,6 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
+_BOARD_TOKEN = re.compile(r'^[A-Za-z0-9_-]+$')
+_NON_TOKEN_SEGMENTS = {'embed', 'job_board', 'js', 'jobs', 'job'}
 
 def _is_greenhouse_board_host(host: str) -> bool:
     labels = host.split('.')
@@ -32,6 +35,11 @@ def greenhouse_board_token(url: str) -> str:
         return path[2]
     if _is_greenhouse_board_host(host) and path and path[0].casefold() != 'embed':
         return path[0]
+    if host.endswith('.greenhouse.io') or host == 'greenhouse.io' or not path:
+        return ''
+    candidate = path[-1]
+    if _BOARD_TOKEN.fullmatch(candidate) and candidate.casefold() not in _NON_TOKEN_SEGMENTS:
+        return candidate
     return ''
 
 

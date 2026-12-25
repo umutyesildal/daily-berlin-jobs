@@ -469,31 +469,30 @@ class PostgresJobStorage:
                 }
                 cursor.execute(
                     """
-                    UPDATE career_sources
-                    SET active = false, updated_at = now()
-                    WHERE lower(career_page) = lower(%s)
-                    RETURNING company_id
+                    SELECT id
+                    FROM companies
+                    WHERE lower(name) = lower(%s)
                     """,
-                    (recorded["career_page"],),
+                    (recorded["name"],),
                 )
-                company_ids = [row[0] for row in cursor.fetchall()]
-                if company_ids:
+                company = cursor.fetchone()
+                if company:
                     cursor.execute(
                         """
-                        UPDATE companies
+                        UPDATE career_sources
                         SET active = false, updated_at = now()
-                        WHERE id = ANY(%s)
+                        WHERE company_id = %s
+                          AND lower(career_page) = lower(%s)
                         """,
-                        (company_ids,),
+                        (company[0], recorded["career_page"]),
                     )
-                else:
                     cursor.execute(
                         """
                         UPDATE companies
                         SET active = false, updated_at = now()
-                        WHERE lower(name) = lower(%s)
+                        WHERE id = %s
                         """,
-                        (recorded["name"],),
+                        (company[0],),
                     )
         return self.record_company_suggestion(
             recorded,
