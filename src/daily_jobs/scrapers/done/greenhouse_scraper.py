@@ -32,7 +32,7 @@ class GreenhouseScraper:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         })
     
-    def scrape_jobs(self, url: str, company_name: str, company_description: str = '', label: str = '') -> List[Dict]:
+    def scrape_jobs(self, url: str, company_name: str, company_description: str = '', label: str = '', *, strict: bool = False) -> List[Dict]:
         """
         Scrape jobs from Greenhouse API
         
@@ -62,6 +62,8 @@ class GreenhouseScraper:
             response.raise_for_status()
             
             data = response.json()
+            if strict and not isinstance(data.get("jobs"), list):
+                raise ValueError("Missing Greenhouse jobs list")
             
             for job_data in data.get('jobs', []):
                 try:
@@ -116,7 +118,8 @@ class GreenhouseScraper:
                 except Exception as e:
                     continue
             
-        except Exception as e:
-            pass
+        except Exception:
+            if strict:
+                raise
         
         return jobs
