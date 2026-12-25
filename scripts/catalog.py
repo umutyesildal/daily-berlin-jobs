@@ -188,7 +188,15 @@ def _current_document_reference(raw: str, base_url: str = "") -> bool:
     return _document_path(absolute) == _document_path(base_url)
 
 
-def _reference_names_board(raw: str) -> bool:
+def _resolved_embed_route(absolute: str) -> bool:
+    try:
+        path = [segment for segment in urlsplit(absolute).path.split("/") if segment]
+    except ValueError:
+        return False
+    return path[:2] == ["embed", "job_board"]
+
+
+def _reference_names_board(raw: str, absolute: str = "") -> bool:
     candidate = html.unescape(str(raw or "")).strip()
     if not candidate or candidate.startswith("#"):
         return False
@@ -197,7 +205,7 @@ def _reference_names_board(raw: str) -> bool:
     except ValueError:
         return False
     token = (parse_qs(parts.query).get("for") or [""])[0].strip()
-    if token:
+    if token and _resolved_embed_route(absolute):
         return True
     path = parts.path.rstrip("/")
     return bool(path) and path not in {".", "./"}
@@ -214,7 +222,7 @@ def _greenhouse_token_from_candidate(raw: str, base_url: str, *, ignore_same_doc
     last_segment = path.rsplit("/", 1)[-1]
     if "." in last_segment:
         return ""
-    if ignore_same_document and not _reference_names_board(raw):
+    if ignore_same_document and not _reference_names_board(raw, absolute):
         if _current_document_reference(raw, base_url):
             return ""
         if html.unescape(str(raw or "")).strip().startswith("?"):

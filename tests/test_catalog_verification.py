@@ -265,6 +265,23 @@ class CatalogVerificationTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
 
+    def test_board_filter_query_does_not_hide_a_real_embed(self):
+        html = (
+            '<base href="https://boards.greenhouse.io/acme/">'
+            '<a href="?for=engineering">Engineering</a>'
+            '<iframe src="/embed/job_board?for=acme-berlin"></iframe>'
+        )
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/jobs", html),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/jobs"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme-berlin")
+
     def test_embed_query_still_counts_when_the_base_already_names_the_board(self):
         html = (
             '<base href="https://boards.greenhouse.io/embed/job_board?for=acme">'
