@@ -4,6 +4,9 @@ on:
   issues:
     types: [opened, edited, labeled]
 
+env:
+  PYTHONPATH: src
+
 permissions:
   contents: read
   issues: write
