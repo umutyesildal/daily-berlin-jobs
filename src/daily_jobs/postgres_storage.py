@@ -19,6 +19,7 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from .company_catalog import normalize_url
+from .scrapers.done.greenhouse_scraper import greenhouse_known_board_token
 from .discovery.boards import extract_boards
 from .discovery.text import norm_name, norm_title
 from .source_health import next_source_health
@@ -298,6 +299,7 @@ class PostgresJobStorage:
         actor: str = "",
         submitted_at: Optional[datetime] = None,
         findings: Optional[list[dict]] = None,
+        event_detail: Optional[dict] = None,
     ) -> int:
         submitted_at = submitted_at or datetime.now(timezone.utc)
         findings = findings or []
@@ -319,11 +321,36 @@ class PostgresJobStorage:
                           NULLIF(%s, ''), NULLIF(%s, ''))
                 ON CONFLICT (source_issue) DO UPDATE SET
                     source_url = EXCLUDED.source_url,
-                    name = EXCLUDED.name,
-                    website = EXCLUDED.website,
-                    career_page = EXCLUDED.career_page,
-                    ats_label = EXCLUDED.ats_label,
-                    berlin_evidence = EXCLUDED.berlin_evidence,
+                    name = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.name
+                        ELSE EXCLUDED.name
+                    END,
+                    website = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.website
+                        ELSE EXCLUDED.website
+                    END,
+                    career_page = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.career_page
+                        ELSE EXCLUDED.career_page
+                    END,
+                    ats_label = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.ats_label
+                        ELSE EXCLUDED.ats_label
+                    END,
+                    berlin_evidence = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.berlin_evidence
+                        ELSE EXCLUDED.berlin_evidence
+                    END,
                     status = EXCLUDED.status,
                     verified_at = COALESCE(EXCLUDED.verified_at, company_suggestions.verified_at),
                     decided_at = COALESCE(EXCLUDED.decided_at, company_suggestions.decided_at),
@@ -354,7 +381,12 @@ class PostgresJobStorage:
                 INSERT INTO company_suggestion_events(suggestion_id, status, actor, detail)
                 VALUES (%s, %s, NULLIF(%s, ''), %s::jsonb)
                 """,
-                (suggestion_id, status, actor, json.dumps({"findings": findings})),
+                (
+                    suggestion_id,
+                    status,
+                    actor,
+                    json.dumps({"findings": findings, **(event_detail or {})}),
+                ),
             )
         return suggestion_id
 
@@ -367,28 +399,53 @@ class PostgresJobStorage:
         actor: str,
         submitted_at: Optional[datetime] = None,
     ) -> int:
+        career_page = suggestion.get("career_page", "")
+        career_token = greenhouse_known_board_token(career_page).casefold()
         with self.connect() as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT s.source_issue
+                SELECT e.detail ->> 'retired_name'
+                FROM company_suggestion_events e
+                JOIN company_suggestions s ON s.id = e.suggestion_id
+                WHERE s.source_issue = %s
+                  AND e.detail ? 'retired_name'
+                """,
+                (source_issue,),
+            )
+            retired_names = {row[0] for row in cursor.fetchall() if row[0]}
+            cursor.execute(
+                """
+                SELECT c.name, c.website, c.active, cs.career_page, s.source_issue
                 FROM companies c
                 LEFT JOIN career_sources cs ON cs.company_id = c.id
                 LEFT JOIN company_suggestions s
                   ON s.name = c.name AND s.status = 'approved'
-                WHERE lower(COALESCE(c.website, '')) = lower(%s)
-                   OR lower(cs.career_page) = lower(%s)
-                   OR lower(c.name) = lower(%s)
-                LIMIT 1
-                """,
-                (
-                    suggestion.get("website", ""),
-                    suggestion.get("career_page", ""),
-                    suggestion.get("name", ""),
-                ),
+                """
             )
-            duplicate = cursor.fetchone()
-            if duplicate and duplicate[0] != source_issue:
+            for name, website, active, stored_page, issue in cursor.fetchall():
+                stored_token = greenhouse_known_board_token(stored_page or "").casefold()
+                matches = (
+                    (website or "").casefold() == str(suggestion.get("website", "")).casefold()
+                    or (name or "").casefold() == str(suggestion.get("name", "")).casefold()
+                    or (stored_page or "").casefold() == career_page.casefold()
+                    or bool(career_token and stored_token and career_token == stored_token)
+                )
+                if not matches:
+                    continue
+                if issue == source_issue:
+                    continue
+                if issue is None and not active and name in retired_names:
+                    continue
                 raise ValueError("Company domain or careers URL is already approved")
+            cursor.execute(
+                """
+                SELECT name, career_page
+                FROM company_suggestions
+                WHERE source_issue = %s AND verified_at IS NOT NULL
+                """,
+                (source_issue,),
+            )
+            previous = cursor.fetchone()
         dataframe = pd.DataFrame(
             [
                 {
@@ -402,6 +459,17 @@ class PostgresJobStorage:
             ]
         )
         self.upsert_companies(dataframe)
+        if previous:
+            self._retire_replaced_approval(
+                previous_name=previous[0] or "",
+                previous_career_page=previous[1] or "",
+                name=suggestion.get("name", ""),
+                career_page=suggestion.get("career_page", ""),
+                source_issue=source_issue,
+            )
+        event_detail = {}
+        if previous and (previous[0] or "") != suggestion.get("name", ""):
+            event_detail["retired_name"] = previous[0] or ""
         return self.record_company_suggestion(
             suggestion,
             source_issue=source_issue,
@@ -409,7 +477,68 @@ class PostgresJobStorage:
             status="approved",
             actor=actor,
             submitted_at=submitted_at,
+            event_detail=event_detail,
         )
+
+    def _retire_replaced_approval(
+        self,
+        *,
+        previous_name: str,
+        previous_career_page: str,
+        name: str,
+        career_page: str,
+        source_issue: int,
+    ) -> None:
+        if previous_name == name and previous_career_page == career_page:
+            return
+        with self.connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT 1
+                FROM company_suggestions
+                WHERE status = 'approved'
+                  AND source_issue <> %s
+                  AND name = %s
+                LIMIT 1
+                """,
+                (source_issue, previous_name),
+            )
+            if cursor.fetchone():
+                return
+            cursor.execute(
+                "SELECT id FROM companies WHERE name = %s",
+                (previous_name,),
+            )
+            company = cursor.fetchone()
+            if not company:
+                return
+            if previous_name != name:
+                cursor.execute(
+                    """
+                    UPDATE career_sources
+                    SET active = false, updated_at = now()
+                    WHERE company_id = %s
+                    """,
+                    (company[0],),
+                )
+                cursor.execute(
+                    """
+                    UPDATE companies
+                    SET active = false, updated_at = now()
+                    WHERE id = %s
+                    """,
+                    (company[0],),
+                )
+                return
+            if previous_career_page and previous_career_page != career_page:
+                cursor.execute(
+                    """
+                    UPDATE career_sources
+                    SET active = false, updated_at = now()
+                    WHERE company_id = %s AND career_page = %s
+                    """,
+                    (company[0], previous_career_page),
+                )
 
     def disable_company_suggestion(
         self,
@@ -422,25 +551,55 @@ class PostgresJobStorage:
         submitted_at: Optional[datetime] = None,
         findings: Optional[list[dict]] = None,
     ) -> int:
+        recorded = suggestion
         with self.connect() as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                UPDATE career_sources
-                SET active = false, updated_at = now()
-                WHERE lower(career_page) = lower(%s)
+                SELECT name, website, career_page, ats_label, berlin_evidence, notes, verified_at
+                FROM company_suggestions
+                WHERE source_issue = %s
                 """,
-                (suggestion.get("career_page", ""),),
+                (source_issue,),
             )
-            cursor.execute(
-                """
-                UPDATE companies
-                SET active = false, updated_at = now()
-                WHERE lower(name) = lower(%s)
-                """,
-                (suggestion.get("name", ""),),
-            )
+            stored = cursor.fetchone()
+            if stored and stored[6] is not None:
+                recorded = {
+                    "name": stored[0] or "",
+                    "website": stored[1] or "",
+                    "career_page": stored[2] or "",
+                    "ats": stored[3] or "",
+                    "berlin_evidence": stored[4] or "",
+                    "notes": stored[5] or suggestion.get("notes", ""),
+                }
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM companies
+                    WHERE name = %s
+                    """,
+                    (recorded["name"],),
+                )
+                company = cursor.fetchone()
+                if company:
+                    cursor.execute(
+                        """
+                        UPDATE career_sources
+                        SET active = false, updated_at = now()
+                        WHERE company_id = %s
+                          AND career_page = %s
+                        """,
+                        (company[0], recorded["career_page"]),
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE companies
+                        SET active = false, updated_at = now()
+                        WHERE id = %s
+                        """,
+                        (company[0],),
+                    )
         return self.record_company_suggestion(
-            suggestion,
+            recorded,
             source_issue=source_issue,
             source_url=source_url,
             status=status,

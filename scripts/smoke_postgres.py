@@ -148,6 +148,132 @@ def main() -> int:
         )
         assert cursor.fetchone()[0] == ["approved", "disabled"]
 
+    exact = {
+        "name": "Acme AI",
+        "website": "https://acme-ai.example",
+        "career_page": "https://boards.greenhouse.io/acme-new",
+        "ats": "greenhouse",
+        "berlin_evidence": "https://acme-ai.example/berlin",
+        "notes": "Exact approved name",
+    }
+    storage.approve_company_suggestion(
+        exact,
+        source_issue=999002,
+        source_url="https://github.com/example/repo/issues/999002",
+        actor="smoke-test",
+    )
+    storage.upsert_companies(pd.DataFrame([{
+        "Name": "Acme ai",
+        "Website": "https://acme-ai-old.example",
+        "Career Page": "https://boards.greenhouse.io/acme-old",
+        "Description": "Earlier capitalization",
+        "Label": "greenhouse",
+        "Active": True,
+    }]))
+    storage.disable_company_suggestion(
+        exact,
+        source_issue=999002,
+        source_url="https://github.com/example/repo/issues/999002",
+        actor="smoke-test",
+    )
+    renamed = {
+        "name": "Acme Case",
+        "website": "https://acme-case.example",
+        "career_page": "https://boards.greenhouse.io/acme-case-old",
+        "ats": "greenhouse",
+        "berlin_evidence": "https://acme-case.example/berlin",
+        "notes": "Original approval",
+    }
+    storage.approve_company_suggestion(
+        renamed,
+        source_issue=999003,
+        source_url="https://github.com/example/repo/issues/999003",
+        actor="smoke-test",
+    )
+    corrected = {
+        **renamed,
+        "name": "Acme CASE",
+        "career_page": "https://boards.greenhouse.io/acme-case-new",
+        "notes": "Corrected approval",
+    }
+    storage.approve_company_suggestion(
+        corrected,
+        source_issue=999003,
+        source_url="https://github.com/example/repo/issues/999003",
+        actor="smoke-test",
+    )
+    storage.approve_company_suggestion(
+        corrected,
+        source_issue=999003,
+        source_url="https://github.com/example/repo/issues/999003",
+        actor="smoke-test",
+    )
+    with storage.connect() as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT active FROM companies WHERE name = %s", ("Acme AI",))
+        assert cursor.fetchone()[0] is False
+        cursor.execute("SELECT active FROM companies WHERE name = %s", ("Acme ai",))
+        assert cursor.fetchone()[0] is True
+        cursor.execute("SELECT active FROM companies WHERE name = %s", ("Acme Case",))
+        assert cursor.fetchone()[0] is False
+        cursor.execute("SELECT active FROM companies WHERE name = %s", ("Acme CASE",))
+        assert cursor.fetchone()[0] is True
+        cursor.execute(
+            "SELECT career_page FROM company_suggestions WHERE source_issue = %s",
+            (999003,),
+        )
+        assert cursor.fetchone()[0] == "https://boards.greenhouse.io/acme-case-new"
+        cursor.execute(
+            """
+            SELECT e.detail ->> 'retired_name'
+            FROM company_suggestion_events e
+            JOIN company_suggestions s ON s.id = e.suggestion_id
+            WHERE s.source_issue = %s AND e.detail ? 'retired_name'
+            """,
+            (999003,),
+        )
+        assert cursor.fetchone()[0] == "Acme Case"
+
+    try:
+        storage.approve_company_suggestion(
+            {
+                "name": "Other Board",
+                "website": "https://other-board.example",
+                "career_page": "https://job-boards.greenhouse.io/acme-case-new",
+                "ats": "greenhouse",
+                "berlin_evidence": "https://other-board.example/berlin",
+                "notes": "Alias duplicate",
+            },
+            source_issue=999004,
+            source_url="https://github.com/example/repo/issues/999004",
+            actor="smoke-test",
+        )
+    except ValueError as exc:
+        assert "already approved" in str(exc)
+    else:
+        raise AssertionError("Greenhouse board aliases must not be approved twice")
+
+    storage.upsert_companies(pd.DataFrame([{
+        "Name": "Broken Source",
+        "Website": "https://broken-source.example",
+        "Career Page": "https://[::1/careers",
+        "Description": "Malformed imported URL",
+        "Label": "greenhouse",
+        "Active": False,
+    }]))
+    storage.approve_company_suggestion(
+        {
+            "name": "Fresh Co",
+            "website": "https://fresh-co.example",
+            "career_page": "https://boards.greenhouse.io/fresh-co",
+            "ats": "greenhouse",
+            "berlin_evidence": "https://fresh-co.example/berlin",
+            "notes": "Approval after a malformed catalog URL",
+        },
+        source_issue=999005,
+        source_url="https://github.com/example/repo/issues/999005",
+        actor="smoke-test",
+    )
+
     alias_stats = storage.upsert_jobs(pd.DataFrame([{
         **common,
         "Job Title": "Software Engineer II",

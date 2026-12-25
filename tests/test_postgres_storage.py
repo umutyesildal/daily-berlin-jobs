@@ -1,8 +1,15 @@
 import unittest
 from datetime import datetime
+from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
-from daily_jobs.postgres_storage import _posted_date, canonicalize_url, job_keys, linkedin_duplicate_ids
+from daily_jobs.postgres_storage import (
+    PostgresJobStorage,
+    _posted_date,
+    canonicalize_url,
+    job_keys,
+    linkedin_duplicate_ids,
+)
 
 
 class PostgresIdentityTests(unittest.TestCase):
@@ -55,6 +62,81 @@ class LinkedInAtsDedupeTests(unittest.TestCase):
         ]
 
         self.assertEqual(linkedin_duplicate_ids(rows), [2, 6])
+
+
+class DisableCompanySuggestionTests(unittest.TestCase):
+    def _storage_with_cursor(self, cursor):
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+        connection.cursor.return_value.__exit__.return_value = False
+        storage = PostgresJobStorage.__new__(PostgresJobStorage)
+        storage.connect = MagicMock()
+        storage.connect.return_value.__enter__.return_value = connection
+        storage.connect.return_value.__exit__.return_value = False
+        return storage
+
+    def test_disable_uses_the_approved_source_not_the_edited_issue_body(self):
+        cursor = MagicMock()
+        cursor.fetchone.side_effect = [
+            (
+                "Approved Co",
+                "https://approved.example",
+                "https://boards.greenhouse.io/approved",
+                "greenhouse",
+                "https://approved.example/berlin",
+                "approved notes",
+                datetime(2026, 1, 1),
+            ),
+            (11,),
+        ]
+        storage = self._storage_with_cursor(cursor)
+        edited = {
+            "name": "Unrelated Co",
+            "website": "https://unrelated.example",
+            "career_page": "https://boards.greenhouse.io/unrelated",
+            "ats": "greenhouse",
+            "berlin_evidence": "https://unrelated.example/berlin",
+            "notes": "edited",
+        }
+        with patch.object(storage, "record_company_suggestion", return_value=7) as record:
+            self.assertEqual(
+                storage.disable_company_suggestion(
+                    edited,
+                    source_issue=42,
+                    source_url="https://github.com/example/repo/issues/42",
+                    actor="maintainer",
+                ),
+                7,
+            )
+        executed = " ".join(call.args[0] for call in cursor.execute.call_args_list)
+        self.assertIn("https://boards.greenhouse.io/approved", str(cursor.execute.call_args_list))
+        self.assertNotIn("https://boards.greenhouse.io/unrelated", str(cursor.execute.call_args_list))
+        self.assertIn("UPDATE career_sources", executed)
+        self.assertIn("company_id = %s", executed)
+        self.assertIn("WHERE name = %s", executed)
+        self.assertNotIn("lower(name)", executed)
+        self.assertNotIn("RETURNING company_id", executed)
+        self.assertEqual(record.call_args.args[0]["career_page"], "https://boards.greenhouse.io/approved")
+        self.assertEqual(record.call_args.args[0]["name"], "Approved Co")
+
+    def test_disable_without_a_prior_approval_does_not_touch_production(self):
+        cursor = MagicMock()
+        cursor.fetchone.return_value = None
+        storage = self._storage_with_cursor(cursor)
+        suggestion = {
+            "name": "Unrelated Co",
+            "career_page": "https://boards.greenhouse.io/unrelated",
+        }
+        with patch.object(storage, "record_company_suggestion", return_value=3) as record:
+            storage.disable_company_suggestion(
+                suggestion,
+                source_issue=43,
+                source_url="https://github.com/example/repo/issues/43",
+            )
+        executed = " ".join(call.args[0] for call in cursor.execute.call_args_list)
+        self.assertNotIn("UPDATE career_sources", executed)
+        self.assertNotIn("UPDATE companies", executed)
+        self.assertEqual(record.call_args.args[0], suggestion)
 
 
 if __name__ == "__main__":

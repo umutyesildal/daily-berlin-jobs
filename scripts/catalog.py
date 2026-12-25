@@ -4,14 +4,19 @@
 from __future__ import annotations
 
 import argparse
+import html
 import ipaddress
 import json
+import re
 import signal
 import socket
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
+
+from bs4 import BeautifulSoup
 
 import pandas as pd
 import requests
@@ -19,11 +24,16 @@ import yaml
 
 from daily_jobs.company_catalog import (
     AtsCatalog,
+    AuditFinding,
     audit_companies,
     parse_issue_form,
     verify_suggestion,
 )
 from daily_jobs.postgres_storage import PostgresJobStorage
+from daily_jobs.scrapers.done.greenhouse_scraper import (
+    canonical_greenhouse_board_url,
+    greenhouse_known_board_token,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +56,243 @@ def load_rows(source: str, input_type: str) -> list[dict]:
     if input_type == "yaml":
         return load_yaml_rows(path)
     return pd.read_csv(path, low_memory=False, dtype=str).fillna("").to_dict(orient="records")
+
+
+_GREENHOUSE_URL = re.compile(
+    r"""(?ix)
+    (?:https?:)?//
+    (?:
+        (?:boards|job-boards)(?:\.[a-z0-9-]+)?\.greenhouse\.io/[^\s"'<>]+
+        | boards-api\.greenhouse\.io/v1/boards/[A-Za-z0-9_-]+
+        | boards\.greenhouse\.io/embed/job_board(?:/js)?\?[^\s"'<>]*
+    )
+    """
+)
+_MAX_CAREERS_PAGE_BYTES = 1_000_000
+
+
+def _public_addresses(hostname: str) -> set:
+    return {
+        ipaddress.ip_address(item[4][0])
+        for item in socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+    }
+
+
+def fetch_public_url(url: str, *, read_body: bool = False) -> tuple[bool, str, str, str]:
+    """Fetch a public URL, following redirects without leaving public addresses."""
+    try:
+        current = url
+        for _ in range(6):
+            hostname = urlsplit(current).hostname
+            scheme = urlsplit(current).scheme.casefold()
+            if scheme not in {"http", "https"} or not hostname:
+                return False, "URL has no hostname", current, ""
+            addresses = _public_addresses(hostname)
+            if not addresses or any(not address.is_global for address in addresses):
+                return False, f"{current} resolves to a private or non-public address", current, ""
+            response = requests.get(
+                current,
+                timeout=15,
+                allow_redirects=False,
+                headers={"User-Agent": "daily-berlin-jobs-catalog-audit/1.0"},
+                stream=True,
+            )
+            if response.is_redirect or response.is_permanent_redirect:
+                target = response.headers.get("location", "")
+                response.close()
+                if not target:
+                    return False, f"{current} returned a redirect without a location", current, ""
+                current = urljoin(current, target)
+                continue
+            ok = response.status_code < 400
+            detail = f"{current} returned HTTP {response.status_code}"
+            body = ""
+            if ok and read_body:
+                chunks = []
+                size = 0
+                for chunk in response.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > _MAX_CAREERS_PAGE_BYTES:
+                        response.close()
+                        return False, f"{current} exceeded the careers page size limit", current, ""
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                try:
+                    body = raw.decode(response.encoding or "utf-8", errors="replace")
+                except LookupError:
+                    body = raw.decode("utf-8", errors="replace")
+            response.close()
+            return ok, detail, current, body
+        return False, f"{url} exceeded the redirect limit", current, ""
+    except requests.RequestException as exc:
+        return False, f"{url} could not be reached: {exc.__class__.__name__}", url, ""
+    except (socket.gaierror, ValueError):
+        return False, f"{url} hostname could not be resolved", url, ""
+
+
+def _absolute_url(raw: str, base_url: str) -> str:
+    candidate = html.unescape(str(raw or "")).strip().rstrip(").,];")
+    if not candidate:
+        return ""
+    try:
+        if candidate.startswith("//"):
+            candidate = "https:" + candidate
+        return urljoin(base_url, candidate)
+    except ValueError:
+        return ""
+
+
+_RESOURCE_LINK_RELS = {
+    "stylesheet",
+    "icon",
+    "shortcut",
+    "apple-touch-icon",
+    "preload",
+    "modulepreload",
+    "prefetch",
+    "dns-prefetch",
+    "preconnect",
+    "manifest",
+}
+_RESOURCE_TAGS = {"img", "source", "video", "audio", "track", "image"}
+
+
+def _document_path(url: str) -> str:
+    try:
+        return urlsplit(url).path.rstrip("/")
+    except ValueError:
+        return ""
+
+
+def _current_document_reference(raw: str, base_url: str = "") -> bool:
+    candidate = html.unescape(str(raw or "")).strip()
+    if not candidate or candidate.startswith("#"):
+        return True
+    if candidate.startswith("?"):
+        return False
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return False
+    if parts.scheme or parts.netloc:
+        return False
+    if parts.path not in {"", ".", "./"}:
+        return False
+    if not base_url:
+        return True
+    absolute = _absolute_url(candidate, base_url)
+    if not absolute:
+        return True
+    return _document_path(absolute) == _document_path(base_url)
+
+
+def _resolved_embed_route(absolute: str) -> bool:
+    try:
+        path = [segment for segment in urlsplit(absolute).path.split("/") if segment]
+    except ValueError:
+        return False
+    return path[:2] == ["embed", "job_board"]
+
+
+def _reference_names_board(raw: str, absolute: str = "") -> bool:
+    candidate = html.unescape(str(raw or "")).strip()
+    if not candidate or candidate.startswith("#"):
+        return False
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return False
+    token = (parse_qs(parts.query).get("for") or [""])[0].strip()
+    if token and _resolved_embed_route(absolute):
+        return True
+    path = parts.path.rstrip("/")
+    return bool(path) and path not in {".", "./"}
+
+
+def _greenhouse_token_from_candidate(raw: str, base_url: str, *, ignore_same_document: bool = False) -> str:
+    absolute = _absolute_url(raw, base_url)
+    if not absolute:
+        return ""
+    token = greenhouse_known_board_token(absolute)
+    if not token:
+        return ""
+    path = urlsplit(absolute).path
+    last_segment = path.rsplit("/", 1)[-1]
+    if "." in last_segment:
+        return ""
+    if ignore_same_document and not _reference_names_board(raw, absolute):
+        if _current_document_reference(raw, base_url):
+            return ""
+        if html.unescape(str(raw or "")).strip().startswith("?"):
+            base_token = greenhouse_known_board_token(base_url)
+            if token.casefold() == base_token.casefold():
+                return ""
+    return token
+
+
+def _skip_board_scan(tag, attribute: str) -> bool:
+    if tag.name in _RESOURCE_TAGS:
+        return True
+    if tag.name == "link" and attribute == "href":
+        rel = tag.get("rel") or []
+        rels = {part.casefold() for part in rel} if isinstance(rel, list) else {str(rel).casefold()}
+        return bool(rels & _RESOURCE_LINK_RELS)
+    return False
+
+
+def greenhouse_tokens_in_text(text: str, base_url: str = "") -> set[str]:
+    tokens: set[str] = set()
+    soup = BeautifulSoup(text or "", "html.parser")
+    document_base = base_url
+    base_tag = soup.find("base", href=True)
+    if base_tag is not None:
+        resolved_base = _absolute_url(base_tag.get("href"), base_url)
+        if resolved_base:
+            document_base = resolved_base
+    for tag in soup.find_all(True):
+        if tag.name == "base":
+            continue
+        for attribute in ("href", "src", "data-src"):
+            if _skip_board_scan(tag, attribute):
+                continue
+            token = _greenhouse_token_from_candidate(
+                tag.get(attribute),
+                document_base,
+                ignore_same_document=True,
+            )
+            if token:
+                tokens.add(token)
+    scan_text = re.sub(r"<base\b[^>]*>", "", text or "", flags=re.I)
+    for match in _GREENHOUSE_URL.finditer(scan_text):
+        token = _greenhouse_token_from_candidate(match.group(0), base_url)
+        if token:
+            tokens.add(token)
+    return tokens
+
+
+def resolve_greenhouse_career_page(url: str) -> tuple[bool, str, str]:
+    """Link a careers URL to one Greenhouse board and return its canonical URL."""
+    known = greenhouse_known_board_token(url)
+    if known:
+        return True, canonical_greenhouse_board_url(known), f"Recognized Greenhouse board {known}"
+    ok, detail, final_url, _ = fetch_public_url(url, read_body=False)
+    if not ok:
+        return False, "", detail
+    redirected = greenhouse_known_board_token(final_url)
+    if redirected:
+        return True, canonical_greenhouse_board_url(redirected), detail
+    ok, detail, final_url, body = fetch_public_url(url, read_body=True)
+    if not ok:
+        return False, "", detail
+    tokens = greenhouse_tokens_in_text(body, final_url or url)
+    if len(tokens) == 1:
+        token = next(iter(tokens))
+        return True, canonical_greenhouse_board_url(token), f"Careers page links to Greenhouse board {token}"
+    if len(tokens) > 1:
+        return False, "", "Careers page links to multiple Greenhouse boards"
+    return False, "", "Custom careers URL is not linked to a Greenhouse board"
 
 
 def check_url(url: str) -> tuple[bool, str]:
@@ -109,6 +356,7 @@ def smoke_scraper(company: str, career_page: str, ats: str) -> tuple[bool, str]:
                 company_name=company,
                 company_description="",
                 label=ats,
+                **({"strict": True} if ats == "greenhouse" else {}),
             )
         except Exception as exc:
             return False, f"Scraper raised {exc.__class__.__name__}: {str(exc)[:200]}"
@@ -140,6 +388,7 @@ def verification_from_event(args) -> tuple[dict, dict, object]:
         AtsCatalog.load(ATS_PATH),
         url_checker=check_url if args.check_urls else None,
         scraper_smoke=smoke_scraper if args.smoke_test else None,
+        career_resolver=resolve_greenhouse_career_page if (args.check_urls or args.smoke_test) else None,
     )
     return issue, suggestion, verification
 
@@ -185,8 +434,38 @@ def export_command(args) -> int:
     return 0
 
 
+class PublicConnections:
+    """Check actual Python socket destinations, including redirects and ATS API calls."""
+
+    blocked = False
+
+    def __call__(self, event, args):
+        if event != "socket.connect":
+            return
+        _, address = args
+        if isinstance(address, tuple):
+            try:
+                ip = ipaddress.ip_address(address[0])
+            except ValueError:
+                pass
+            else:
+                if ip.is_global and not ip.is_multicast:
+                    return
+        self.blocked = True
+        raise PermissionError("Catalog verification requires a public IP address")
+
+
 def verify_issue_command(args) -> int:
+    # This command runs in its own process, without database credentials.
+    connections = PublicConnections()
+    sys.addaudithook(connections)
     issue, _, verification = verification_from_event(args)
+    if connections.blocked:
+        # Some scrapers handle network errors by returning an empty list.
+        verification.status = "needs_info"
+        verification.findings.append(
+            AuditFinding("blocked_connection", "error", "Verification requires public destinations")
+        )
     payload = {
         "issue": issue["number"],
         "source_url": issue["html_url"],
@@ -197,11 +476,29 @@ def verify_issue_command(args) -> int:
 
 
 def approve_issue_command(args) -> int:
-    issue, suggestion, verification = verification_from_event(args)
-    if verification.status != "verified":
-        print(json.dumps(verification.to_dict(), indent=2), file=sys.stderr)
-        raise RuntimeError("Suggestion must pass verification before approval")
-    normalized = {**suggestion, **verification.normalized}
+    issue, suggestion = read_issue_event(Path(args.event))
+    if args.result:
+        payload = json.loads(Path(args.result).read_text(encoding="utf-8"))
+        if int(payload.get("issue") or 0) != int(issue["number"]):
+            raise RuntimeError("Verification result does not match the issue event")
+        if payload.get("status") != "verified":
+            print(json.dumps(payload, indent=2), file=sys.stderr)
+            raise RuntimeError("Suggestion must pass verification before approval")
+        verified = payload.get("normalized") or {}
+        normalized = {
+            **suggestion,
+            **{
+                key: verified[key]
+                for key in ("name", "website", "career_page", "ats", "berlin_evidence")
+                if key in verified
+            },
+        }
+    else:
+        _, _, verification = verification_from_event(args)
+        if verification.status != "verified":
+            print(json.dumps(verification.to_dict(), indent=2), file=sys.stderr)
+            raise RuntimeError("Suggestion must pass verification before approval")
+        normalized = {**suggestion, **verification.normalized}
     submitted_at = datetime.fromisoformat(issue["created_at"].replace("Z", "+00:00"))
     storage = PostgresJobStorage()
     storage.migrate()
@@ -286,6 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
         item.add_argument("--smoke-test", action="store_true")
         if command == "approve-issue":
             item.add_argument("--actor", required=True)
+            item.add_argument("--result")
         item.set_defaults(handler=handler)
 
     decision = subparsers.add_parser("record-decision")

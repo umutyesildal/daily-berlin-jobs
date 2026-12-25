@@ -81,6 +81,12 @@ Before approval, a suggestion must:
 5. return a usable careers page without credentials;
 6. pass a small scraper smoke test before activation.
 
+Greenhouse suggestions must resolve to one board. A recognized board, embed, or
+API URL is enough. A custom careers URL must redirect to that board or link to
+it on the page. Verification stores the canonical board URL, and approval
+repeats the same credential-free checks before writing that URL. A path suffix
+on a custom URL is not treated as proof of which board the company uses.
+
 Unknown ATS suggestions are still valuable. They should create a separate
 scraper-support task instead of being silently activated with the wrong label.
 
@@ -129,14 +135,20 @@ labels. It cannot access the production database.
 
 When a suggestion is `verified`, a maintainer may add the
 `company-status:approved` label. The approval job repeats URL and scraper
-verification, applies migrations, upserts the company and career source
-idempotently, and records the source issue, actor, and timestamps in
-`company_suggestions` and `company_suggestion_events`.
+verification without database credentials, applies migrations, upserts the
+company and career source idempotently, and records the source issue, actor,
+and timestamps in `company_suggestions` and `company_suggestion_events`.
+Reapproving the same issue after a corrected name or careers URL retires the
+previously approved company row for that issue.
 
 Adding `company-status:rejected` records a rejected decision. Adding
-`company-status:disabled` records the decision and deactivates the matching
-company and career source. Disabling a source does not delete its historical
-jobs.
+`company-status:disabled` records the decision and, if that issue was previously
+approved, deactivates the stored company and career source from that approval.
+The company lookup uses the exact approved name. Later edits to the issue body
+do not change which production source is disabled. Disabling a source does not
+delete its historical jobs. Repeating an unchanged approval after a name
+correction stays idempotent. Greenhouse careers URLs that point at the same
+board count as duplicates even when the host or embed form differs.
 
 ## Guardrails
 
