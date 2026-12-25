@@ -11,12 +11,13 @@ from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
-_GREENHOUSE_BOARD_HOSTS = {
-    'boards.greenhouse.io',
-    'job-boards.greenhouse.io',
-    'boards.eu.greenhouse.io',
-    'job-boards.eu.greenhouse.io',
-}
+def _is_greenhouse_board_host(host: str) -> bool:
+    labels = host.split('.')
+    return (
+        len(labels) >= 3
+        and labels[-2:] == ['greenhouse', 'io']
+        and labels[0] in {'boards', 'job-boards'}
+    )
 
 
 def greenhouse_board_token(url: str) -> str:
@@ -29,7 +30,7 @@ def greenhouse_board_token(url: str) -> str:
         return (query.get('for') or [''])[0].strip()
     if host == 'boards-api.greenhouse.io' and len(path) >= 3 and path[:2] == ['v1', 'boards']:
         return path[2]
-    if host in _GREENHOUSE_BOARD_HOSTS and path and path[0].casefold() != 'embed':
+    if _is_greenhouse_board_host(host) and path and path[0].casefold() != 'embed':
         return path[0]
     return ''
 

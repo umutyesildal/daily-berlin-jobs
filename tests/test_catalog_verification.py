@@ -58,6 +58,14 @@ class CatalogVerificationTests(unittest.TestCase):
             greenhouse_board_token("https://boards.greenhouse.io/cultureamp"),
             "cultureamp",
         )
+        self.assertEqual(
+            greenhouse_board_token("https://boards.us.greenhouse.io/example"),
+            "example",
+        )
+        self.assertEqual(
+            greenhouse_board_token("https://job-boards.us.greenhouse.io/example"),
+            "example",
+        )
 
     def test_greenhouse_embed_url_uses_the_for_board_identifier(self):
         with patch("requests.Session.get") as get:
