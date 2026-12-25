@@ -8,6 +8,7 @@ import ipaddress
 import json
 import signal
 import socket
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ import yaml
 
 from daily_jobs.company_catalog import (
     AtsCatalog,
+    AuditFinding,
     audit_companies,
     parse_issue_form,
     verify_suggestion,
@@ -109,6 +111,7 @@ def smoke_scraper(company: str, career_page: str, ats: str) -> tuple[bool, str]:
                 company_name=company,
                 company_description="",
                 label=ats,
+                **({"strict": True} if ats == "greenhouse" else {}),
             )
         except Exception as exc:
             return False, f"Scraper raised {exc.__class__.__name__}: {str(exc)[:200]}"
@@ -185,8 +188,38 @@ def export_command(args) -> int:
     return 0
 
 
+class PublicConnections:
+    """Check actual Python socket destinations, including redirects and ATS API calls."""
+
+    blocked = False
+
+    def __call__(self, event, args):
+        if event != "socket.connect":
+            return
+        _, address = args
+        if isinstance(address, tuple):
+            try:
+                ip = ipaddress.ip_address(address[0])
+            except ValueError:
+                pass
+            else:
+                if ip.is_global and not ip.is_multicast:
+                    return
+        self.blocked = True
+        raise PermissionError("Catalog verification requires a public IP address")
+
+
 def verify_issue_command(args) -> int:
+    # This command runs in its own process, without database credentials.
+    connections = PublicConnections()
+    sys.addaudithook(connections)
     issue, _, verification = verification_from_event(args)
+    if connections.blocked:
+        # Some scrapers handle network errors by returning an empty list.
+        verification.status = "needs_info"
+        verification.findings.append(
+            AuditFinding("blocked_connection", "error", "Verification requires public destinations")
+        )
     payload = {
         "issue": issue["number"],
         "source_url": issue["html_url"],
