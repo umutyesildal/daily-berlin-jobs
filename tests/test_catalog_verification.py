@@ -236,6 +236,35 @@ class CatalogVerificationTests(unittest.TestCase):
         self.assertEqual(canonical, "")
         self.assertIn("not linked", detail)
 
+    def test_explicit_relative_board_path_still_resolves_against_the_same_base(self):
+        html = '<base href="https://boards.greenhouse.io/acme/"><a href="/acme">Open jobs</a>'
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/jobs", html),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/jobs"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+
+    def test_query_only_embed_supplies_the_greenhouse_board(self):
+        html = (
+            '<base href="https://boards.greenhouse.io/embed/job_board">'
+            '<iframe src="?for=acme"></iframe>'
+        )
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/jobs", html),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/jobs"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+
     def test_fragment_link_does_not_hide_a_relative_greenhouse_embed(self):
         html = (
             '<base href="https://boards.greenhouse.io/">'

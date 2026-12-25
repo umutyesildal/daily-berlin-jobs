@@ -159,28 +159,24 @@ _RESOURCE_LINK_RELS = {
 _RESOURCE_TAGS = {"img", "source", "video", "audio", "track", "image"}
 
 
-def _same_document(url: str, base_url: str) -> bool:
+def _current_document_reference(raw: str) -> bool:
+    candidate = html.unescape(str(raw or "")).strip()
+    if not candidate or candidate.startswith("#"):
+        return True
+    if candidate.startswith("?"):
+        return False
     try:
-        left = urlsplit(url)
-        right = urlsplit(base_url)
+        parts = urlsplit(candidate)
     except ValueError:
         return False
-    return (
-        left.scheme.casefold(),
-        (left.hostname or "").casefold(),
-        left.path.rstrip("/") or "/",
-    ) == (
-        right.scheme.casefold(),
-        (right.hostname or "").casefold(),
-        right.path.rstrip("/") or "/",
-    )
+    if parts.scheme or parts.netloc:
+        return False
+    return parts.path in {"", ".", "./"}
 
 
 def _greenhouse_token_from_candidate(raw: str, base_url: str, *, ignore_same_document: bool = False) -> str:
     absolute = _absolute_url(raw, base_url)
     if not absolute:
-        return ""
-    if ignore_same_document and _same_document(absolute, base_url):
         return ""
     token = greenhouse_known_board_token(absolute)
     if not token:
@@ -189,6 +185,12 @@ def _greenhouse_token_from_candidate(raw: str, base_url: str, *, ignore_same_doc
     last_segment = path.rsplit("/", 1)[-1]
     if "." in last_segment:
         return ""
+    if ignore_same_document and _current_document_reference(raw):
+        return ""
+    if ignore_same_document and html.unescape(str(raw or "")).strip().startswith("?"):
+        base_token = greenhouse_known_board_token(base_url)
+        if token.casefold() == base_token.casefold():
+            return ""
     return token
 
 
