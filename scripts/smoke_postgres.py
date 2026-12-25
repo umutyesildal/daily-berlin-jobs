@@ -190,13 +190,20 @@ def main() -> int:
         source_url="https://github.com/example/repo/issues/999003",
         actor="smoke-test",
     )
+    corrected = {
+        **renamed,
+        "name": "Acme CASE",
+        "career_page": "https://boards.greenhouse.io/acme-case-new",
+        "notes": "Corrected approval",
+    }
     storage.approve_company_suggestion(
-        {
-            **renamed,
-            "name": "Acme CASE",
-            "career_page": "https://boards.greenhouse.io/acme-case-new",
-            "notes": "Corrected approval",
-        },
+        corrected,
+        source_issue=999003,
+        source_url="https://github.com/example/repo/issues/999003",
+        actor="smoke-test",
+    )
+    storage.approve_company_suggestion(
+        corrected,
         source_issue=999003,
         source_url="https://github.com/example/repo/issues/999003",
         actor="smoke-test",
@@ -215,6 +222,35 @@ def main() -> int:
             (999003,),
         )
         assert cursor.fetchone()[0] == "https://boards.greenhouse.io/acme-case-new"
+        cursor.execute(
+            """
+            SELECT e.detail ->> 'retired_name'
+            FROM company_suggestion_events e
+            JOIN company_suggestions s ON s.id = e.suggestion_id
+            WHERE s.source_issue = %s AND e.detail ? 'retired_name'
+            """,
+            (999003,),
+        )
+        assert cursor.fetchone()[0] == "Acme Case"
+
+    try:
+        storage.approve_company_suggestion(
+            {
+                "name": "Other Board",
+                "website": "https://other-board.example",
+                "career_page": "https://job-boards.greenhouse.io/acme-case-new",
+                "ats": "greenhouse",
+                "berlin_evidence": "https://other-board.example/berlin",
+                "notes": "Alias duplicate",
+            },
+            source_issue=999004,
+            source_url="https://github.com/example/repo/issues/999004",
+            actor="smoke-test",
+        )
+    except ValueError as exc:
+        assert "already approved" in str(exc)
+    else:
+        raise AssertionError("Greenhouse board aliases must not be approved twice")
 
     alias_stats = storage.upsert_jobs(pd.DataFrame([{
         **common,

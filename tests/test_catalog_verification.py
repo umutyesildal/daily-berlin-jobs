@@ -1,3 +1,4 @@
+import ipaddress
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -77,6 +78,12 @@ class CatalogVerificationTests(unittest.TestCase):
             greenhouse_known_board_token("https://careers.example.com/example"),
             "",
         )
+        self.assertEqual(
+            greenhouse_known_board_token(
+                "https://careers.example.com/embed/job_board?for=example"
+            ),
+            "",
+        )
 
     def test_custom_careers_url_uses_the_linked_board_not_the_path_suffix(self):
         suggestion = {
@@ -152,6 +159,80 @@ class CatalogVerificationTests(unittest.TestCase):
             )
         self.assertTrue(ok)
         self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+
+    def test_same_site_embed_path_does_not_resolve_a_greenhouse_board(self):
+        html = '<iframe src="/embed/job_board?for=acme"></iframe>'
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/berlin", html),
+        ):
+            ok, canonical, detail = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/berlin"
+            )
+        self.assertFalse(ok)
+        self.assertEqual(canonical, "")
+        self.assertIn("not linked", detail)
+
+    def test_percent_encoded_greenhouse_embed_resolves_the_board(self):
+        html = '<script src="https://boards.greenhouse.io/embed/job_board/js?for=acme%2Dlabs"></script>'
+        tokens = catalog.greenhouse_tokens_in_text(html, "https://careers.acme.example/berlin")
+        self.assertEqual(tokens, {"acme-labs"})
+
+    def test_redirect_to_a_board_does_not_read_the_destination_body(self):
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(
+                True,
+                "https://boards-api.greenhouse.io/v1/boards/acme/jobs returned HTTP 200",
+                "https://boards-api.greenhouse.io/v1/boards/acme/jobs",
+                "",
+            ),
+        ) as fetch:
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/berlin"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+        fetch.assert_called_once_with("https://careers.acme.example/berlin", read_body=False)
+
+    def test_unknown_page_charset_falls_back_to_utf8(self):
+        response = Mock()
+        response.is_redirect = False
+        response.is_permanent_redirect = False
+        response.status_code = 200
+        response.encoding = "not-a-real-charset"
+        response.iter_content.return_value = [b"<html>ok</html>"]
+        response.close = Mock()
+        with patch.object(
+            catalog, "_public_addresses", return_value={ipaddress.ip_address("1.1.1.1")}
+        ), patch.object(catalog.requests, "get", return_value=response):
+            ok, _, _, body = catalog.fetch_public_url("https://careers.acme.example/berlin", read_body=True)
+        self.assertTrue(ok)
+        self.assertIn("ok", body)
+
+    def test_greenhouse_board_aliases_count_as_the_same_careers_source(self):
+        catalog_ats = AtsCatalog.load(Path(__file__).resolve().parents[1] / "catalog" / "ats.yaml")
+        result = verify_suggestion(
+            {
+                "name": "Other Co",
+                "website": "https://other.example",
+                "career_page": "https://boards.greenhouse.io/acme",
+                "ats": "greenhouse",
+                "berlin_evidence": "https://other.example/berlin",
+            },
+            [{
+                "name": "Acme",
+                "website": "https://acme.example",
+                "career_page": "https://job-boards.greenhouse.io/acme",
+                "ats": "greenhouse",
+                "active": True,
+            }],
+            catalog_ats,
+        )
+        self.assertEqual(result.status, "needs_info")
+        self.assertTrue(any(finding.code == "duplicate_career_url" for finding in result.findings))
 
     def test_greenhouse_embed_url_uses_the_for_board_identifier(self):
         with patch("requests.Session.get") as get:

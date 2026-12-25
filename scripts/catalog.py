@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import ipaddress
 import json
 import re
@@ -14,6 +15,8 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
+
+from bs4 import BeautifulSoup
 
 import pandas as pd
 import requests
@@ -115,7 +118,11 @@ def fetch_public_url(url: str, *, read_body: bool = False) -> tuple[bool, str, s
                         response.close()
                         return False, f"{current} exceeded the careers page size limit", current, ""
                     chunks.append(chunk)
-                body = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+                raw = b"".join(chunks)
+                try:
+                    body = raw.decode(response.encoding or "utf-8", errors="replace")
+                except LookupError:
+                    body = raw.decode("utf-8", errors="replace")
             response.close()
             return ok, detail, current, body
         return False, f"{url} exceeded the redirect limit", current, ""
@@ -125,21 +132,28 @@ def fetch_public_url(url: str, *, read_body: bool = False) -> tuple[bool, str, s
         return False, f"{url} hostname could not be resolved", url, ""
 
 
-def greenhouse_tokens_in_text(text: str) -> set[str]:
+def _greenhouse_token_from_candidate(raw: str, base_url: str) -> str:
+    candidate = html.unescape(str(raw or "")).strip().rstrip(").,];")
+    if not candidate:
+        return ""
+    if candidate.startswith("//"):
+        candidate = "https:" + candidate
+    absolute = urljoin(base_url, candidate)
+    return greenhouse_known_board_token(absolute)
+
+
+def greenhouse_tokens_in_text(text: str, base_url: str = "") -> set[str]:
     tokens: set[str] = set()
+    soup = BeautifulSoup(text or "", "html.parser")
+    for tag in soup.find_all(True):
+        for attribute in ("href", "src", "data-src"):
+            token = _greenhouse_token_from_candidate(tag.get(attribute), base_url)
+            if token:
+                tokens.add(token)
     for match in _GREENHOUSE_URL.finditer(text or ""):
-        raw = match.group(0)
-        if raw.startswith("//"):
-            raw = "https:" + raw
-        token = greenhouse_known_board_token(raw.rstrip(").,];"))
+        token = _greenhouse_token_from_candidate(match.group(0), base_url)
         if token:
             tokens.add(token)
-    for match in re.finditer(
-        r"embed/job_board(?:/js)?\?[^\"'\s<>]*\bfor=([A-Za-z0-9_-]+)",
-        text or "",
-        re.I,
-    ):
-        tokens.add(match.group(1))
     return tokens
 
 
@@ -148,13 +162,16 @@ def resolve_greenhouse_career_page(url: str) -> tuple[bool, str, str]:
     known = greenhouse_known_board_token(url)
     if known:
         return True, canonical_greenhouse_board_url(known), f"Recognized Greenhouse board {known}"
-    ok, detail, final_url, body = fetch_public_url(url, read_body=True)
+    ok, detail, final_url, _ = fetch_public_url(url, read_body=False)
     if not ok:
         return False, "", detail
     redirected = greenhouse_known_board_token(final_url)
     if redirected:
         return True, canonical_greenhouse_board_url(redirected), detail
-    tokens = greenhouse_tokens_in_text(body)
+    ok, detail, final_url, body = fetch_public_url(url, read_body=True)
+    if not ok:
+        return False, "", detail
+    tokens = greenhouse_tokens_in_text(body, final_url or url)
     if len(tokens) == 1:
         token = next(iter(tokens))
         return True, canonical_greenhouse_board_url(token), f"Careers page links to Greenhouse board {token}"

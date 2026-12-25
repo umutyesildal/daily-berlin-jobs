@@ -19,6 +19,7 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from .company_catalog import normalize_url
+from .scrapers.done.greenhouse_scraper import greenhouse_known_board_token
 from .discovery.boards import extract_boards
 from .discovery.text import norm_name, norm_title
 from .source_health import next_source_health
@@ -298,6 +299,7 @@ class PostgresJobStorage:
         actor: str = "",
         submitted_at: Optional[datetime] = None,
         findings: Optional[list[dict]] = None,
+        event_detail: Optional[dict] = None,
     ) -> int:
         submitted_at = submitted_at or datetime.now(timezone.utc)
         findings = findings or []
@@ -379,7 +381,12 @@ class PostgresJobStorage:
                 INSERT INTO company_suggestion_events(suggestion_id, status, actor, detail)
                 VALUES (%s, %s, NULLIF(%s, ''), %s::jsonb)
                 """,
-                (suggestion_id, status, actor, json.dumps({"findings": findings})),
+                (
+                    suggestion_id,
+                    status,
+                    actor,
+                    json.dumps({"findings": findings, **(event_detail or {})}),
+                ),
             )
         return suggestion_id
 
@@ -392,27 +399,43 @@ class PostgresJobStorage:
         actor: str,
         submitted_at: Optional[datetime] = None,
     ) -> int:
+        career_page = suggestion.get("career_page", "")
+        career_token = greenhouse_known_board_token(career_page).casefold()
         with self.connect() as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT s.source_issue
+                SELECT e.detail ->> 'retired_name'
+                FROM company_suggestion_events e
+                JOIN company_suggestions s ON s.id = e.suggestion_id
+                WHERE s.source_issue = %s
+                  AND e.detail ? 'retired_name'
+                """,
+                (source_issue,),
+            )
+            retired_names = {row[0] for row in cursor.fetchall() if row[0]}
+            cursor.execute(
+                """
+                SELECT c.name, c.website, c.active, cs.career_page, s.source_issue
                 FROM companies c
                 LEFT JOIN career_sources cs ON cs.company_id = c.id
                 LEFT JOIN company_suggestions s
                   ON s.name = c.name AND s.status = 'approved'
-                WHERE lower(COALESCE(c.website, '')) = lower(%s)
-                   OR lower(cs.career_page) = lower(%s)
-                   OR lower(c.name) = lower(%s)
-                LIMIT 1
-                """,
-                (
-                    suggestion.get("website", ""),
-                    suggestion.get("career_page", ""),
-                    suggestion.get("name", ""),
-                ),
+                """
             )
-            duplicate = cursor.fetchone()
-            if duplicate and duplicate[0] != source_issue:
+            for name, website, active, stored_page, issue in cursor.fetchall():
+                stored_token = greenhouse_known_board_token(stored_page or "").casefold()
+                matches = (
+                    (website or "").casefold() == str(suggestion.get("website", "")).casefold()
+                    or (name or "").casefold() == str(suggestion.get("name", "")).casefold()
+                    or (stored_page or "").casefold() == career_page.casefold()
+                    or bool(career_token and stored_token and career_token == stored_token)
+                )
+                if not matches:
+                    continue
+                if issue == source_issue:
+                    continue
+                if issue is None and not active and name in retired_names:
+                    continue
                 raise ValueError("Company domain or careers URL is already approved")
             cursor.execute(
                 """
@@ -444,6 +467,9 @@ class PostgresJobStorage:
                 career_page=suggestion.get("career_page", ""),
                 source_issue=source_issue,
             )
+        event_detail = {}
+        if previous and (previous[0] or "") != suggestion.get("name", ""):
+            event_detail["retired_name"] = previous[0] or ""
         return self.record_company_suggestion(
             suggestion,
             source_issue=source_issue,
@@ -451,6 +477,7 @@ class PostgresJobStorage:
             status="approved",
             actor=actor,
             submitted_at=submitted_at,
+            event_detail=event_detail,
         )
 
     def _retire_replaced_approval(

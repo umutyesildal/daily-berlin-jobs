@@ -146,7 +146,9 @@ Adding `company-status:rejected` records a rejected decision. Adding
 approved, deactivates the stored company and career source from that approval.
 The company lookup uses the exact approved name. Later edits to the issue body
 do not change which production source is disabled. Disabling a source does not
-delete its historical jobs.
+delete its historical jobs. Repeating an unchanged approval after a name
+correction stays idempotent. Greenhouse careers URLs that point at the same
+board count as duplicates even when the host or embed form differs.
 
 ## Guardrails
 

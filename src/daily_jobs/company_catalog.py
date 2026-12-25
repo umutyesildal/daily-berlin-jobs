@@ -13,6 +13,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import yaml
 
+from daily_jobs.scrapers.done.greenhouse_scraper import greenhouse_known_board_token
+
 
 SUGGESTION_STATUSES = {
     "submitted",
@@ -350,6 +352,14 @@ class SuggestionVerification:
         }
 
 
+def _same_career_source(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    left_token = greenhouse_known_board_token(left)
+    right_token = greenhouse_known_board_token(right)
+    return bool(left_token and right_token and left_token.casefold() == right_token.casefold())
+
+
 def verify_suggestion(
     suggestion: dict,
     existing_rows: Iterable[dict],
@@ -419,7 +429,7 @@ def verify_suggestion(
                     f"Company domain already belongs to {company.name}",
                 )
             )
-        if career_page and company.career_page == career_page:
+        if career_page and _same_career_source(company.career_page, career_page):
             findings.append(
                 AuditFinding(
                     "duplicate_career_url",

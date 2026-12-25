@@ -30,6 +30,8 @@ def greenhouse_known_board_token(url: str) -> str:
     path = [segment for segment in parts.path.split('/') if segment]
     query = parse_qs(parts.query)
     if path[:2] == ['embed', 'job_board']:
+        if not (host == 'greenhouse.io' or host.endswith('.greenhouse.io')):
+            return ''
         token = (query.get('for') or [''])[0].strip()
         return token if _BOARD_TOKEN.fullmatch(token) else ''
     if host == 'boards-api.greenhouse.io' and len(path) >= 3 and path[:2] == ['v1', 'boards']:
