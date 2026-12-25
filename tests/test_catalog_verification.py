@@ -84,6 +84,7 @@ class CatalogVerificationTests(unittest.TestCase):
             ),
             "",
         )
+        self.assertEqual(greenhouse_known_board_token("https://[::1/careers"), "")
 
     def test_custom_careers_url_uses_the_linked_board_not_the_path_suffix(self):
         suggestion = {
@@ -173,6 +174,35 @@ class CatalogVerificationTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(canonical, "")
         self.assertIn("not linked", detail)
+
+    def test_malformed_page_link_does_not_hide_a_greenhouse_embed(self):
+        html = (
+            '<a href="https://["></a>'
+            '<script src="https://boards.greenhouse.io/embed/job_board/js?for=acme"></script>'
+        )
+        tokens = catalog.greenhouse_tokens_in_text(html, "https://careers.acme.example/berlin")
+        self.assertEqual(tokens, {"acme"})
+
+    def test_greenhouse_base_href_resolves_a_relative_embed(self):
+        html = (
+            '<base href="https://boards.greenhouse.io/">'
+            '<iframe src="/embed/job_board?for=acme"></iframe>'
+        )
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/jobs", html),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/jobs"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+
+    def test_greenhouse_base_href_alone_is_not_a_board_link(self):
+        html = '<base href="https://boards.greenhouse.io/acme"><p>Jobs in Berlin</p>'
+        tokens = catalog.greenhouse_tokens_in_text(html, "https://careers.acme.example/jobs")
+        self.assertEqual(tokens, set())
 
     def test_percent_encoded_greenhouse_embed_resolves_the_board(self):
         html = '<script src="https://boards.greenhouse.io/embed/job_board/js?for=acme%2Dlabs"></script>'

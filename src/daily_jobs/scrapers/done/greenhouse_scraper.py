@@ -25,7 +25,10 @@ def _is_greenhouse_board_host(host: str) -> bool:
 
 def greenhouse_known_board_token(url: str) -> str:
     """Return a board token only from a recognized Greenhouse host, embed, or API URL."""
-    parts = urlsplit(str(url or ''))
+    try:
+        parts = urlsplit(str(url or ''))
+    except ValueError:
+        return ''
     host = (parts.hostname or '').casefold()
     path = [segment for segment in parts.path.split('/') if segment]
     query = parse_qs(parts.query)

@@ -252,6 +252,28 @@ def main() -> int:
     else:
         raise AssertionError("Greenhouse board aliases must not be approved twice")
 
+    storage.upsert_companies(pd.DataFrame([{
+        "Name": "Broken Source",
+        "Website": "https://broken-source.example",
+        "Career Page": "https://[::1/careers",
+        "Description": "Malformed imported URL",
+        "Label": "greenhouse",
+        "Active": False,
+    }]))
+    storage.approve_company_suggestion(
+        {
+            "name": "Fresh Co",
+            "website": "https://fresh-co.example",
+            "career_page": "https://boards.greenhouse.io/fresh-co",
+            "ats": "greenhouse",
+            "berlin_evidence": "https://fresh-co.example/berlin",
+            "notes": "Approval after a malformed catalog URL",
+        },
+        source_issue=999005,
+        source_url="https://github.com/example/repo/issues/999005",
+        actor="smoke-test",
+    )
+
     alias_stats = storage.upsert_jobs(pd.DataFrame([{
         **common,
         "Job Title": "Software Engineer II",

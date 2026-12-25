@@ -132,25 +132,43 @@ def fetch_public_url(url: str, *, read_body: bool = False) -> tuple[bool, str, s
         return False, f"{url} hostname could not be resolved", url, ""
 
 
-def _greenhouse_token_from_candidate(raw: str, base_url: str) -> str:
+def _absolute_url(raw: str, base_url: str) -> str:
     candidate = html.unescape(str(raw or "")).strip().rstrip(").,];")
     if not candidate:
         return ""
-    if candidate.startswith("//"):
-        candidate = "https:" + candidate
-    absolute = urljoin(base_url, candidate)
+    try:
+        if candidate.startswith("//"):
+            candidate = "https:" + candidate
+        return urljoin(base_url, candidate)
+    except ValueError:
+        return ""
+
+
+def _greenhouse_token_from_candidate(raw: str, base_url: str) -> str:
+    absolute = _absolute_url(raw, base_url)
+    if not absolute:
+        return ""
     return greenhouse_known_board_token(absolute)
 
 
 def greenhouse_tokens_in_text(text: str, base_url: str = "") -> set[str]:
     tokens: set[str] = set()
     soup = BeautifulSoup(text or "", "html.parser")
+    document_base = base_url
+    base_tag = soup.find("base", href=True)
+    if base_tag is not None:
+        resolved_base = _absolute_url(base_tag.get("href"), base_url)
+        if resolved_base:
+            document_base = resolved_base
     for tag in soup.find_all(True):
+        if tag.name == "base":
+            continue
         for attribute in ("href", "src", "data-src"):
-            token = _greenhouse_token_from_candidate(tag.get(attribute), base_url)
+            token = _greenhouse_token_from_candidate(tag.get(attribute), document_base)
             if token:
                 tokens.add(token)
-    for match in _GREENHOUSE_URL.finditer(text or ""):
+    scan_text = re.sub(r"<base\b[^>]*>", "", text or "", flags=re.I)
+    for match in _GREENHOUSE_URL.finditer(scan_text):
         token = _greenhouse_token_from_candidate(match.group(0), base_url)
         if token:
             tokens.add(token)
