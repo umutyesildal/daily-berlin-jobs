@@ -265,6 +265,38 @@ class CatalogVerificationTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
 
+    def test_embed_query_still_counts_when_the_base_already_names_the_board(self):
+        html = (
+            '<base href="https://boards.greenhouse.io/embed/job_board?for=acme">'
+            '<iframe src="?for=acme"></iframe>'
+        )
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/jobs", html),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/jobs"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+
+    def test_same_path_embed_query_supplies_the_greenhouse_board(self):
+        html = (
+            '<base href="https://boards.greenhouse.io/embed/job_board/">'
+            '<iframe src="./?for=acme"></iframe>'
+        )
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/jobs", html),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/jobs"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+
     def test_query_only_embed_supplies_the_greenhouse_board(self):
         html = (
             '<base href="https://boards.greenhouse.io/embed/job_board">'

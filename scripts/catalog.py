@@ -14,7 +14,7 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -188,6 +188,21 @@ def _current_document_reference(raw: str, base_url: str = "") -> bool:
     return _document_path(absolute) == _document_path(base_url)
 
 
+def _reference_names_board(raw: str) -> bool:
+    candidate = html.unescape(str(raw or "")).strip()
+    if not candidate or candidate.startswith("#"):
+        return False
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return False
+    token = (parse_qs(parts.query).get("for") or [""])[0].strip()
+    if token:
+        return True
+    path = parts.path.rstrip("/")
+    return bool(path) and path not in {".", "./"}
+
+
 def _greenhouse_token_from_candidate(raw: str, base_url: str, *, ignore_same_document: bool = False) -> str:
     absolute = _absolute_url(raw, base_url)
     if not absolute:
@@ -199,12 +214,13 @@ def _greenhouse_token_from_candidate(raw: str, base_url: str, *, ignore_same_doc
     last_segment = path.rsplit("/", 1)[-1]
     if "." in last_segment:
         return ""
-    if ignore_same_document and _current_document_reference(raw, base_url):
-        return ""
-    if ignore_same_document and html.unescape(str(raw or "")).strip().startswith("?"):
-        base_token = greenhouse_known_board_token(base_url)
-        if token.casefold() == base_token.casefold():
+    if ignore_same_document and not _reference_names_board(raw):
+        if _current_document_reference(raw, base_url):
             return ""
+        if html.unescape(str(raw or "")).strip().startswith("?"):
+            base_token = greenhouse_known_board_token(base_url)
+            if token.casefold() == base_token.casefold():
+                return ""
     return token
 
 
