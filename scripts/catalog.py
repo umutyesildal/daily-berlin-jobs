@@ -159,9 +159,28 @@ _RESOURCE_LINK_RELS = {
 _RESOURCE_TAGS = {"img", "source", "video", "audio", "track", "image"}
 
 
-def _greenhouse_token_from_candidate(raw: str, base_url: str) -> str:
+def _same_document(url: str, base_url: str) -> bool:
+    try:
+        left = urlsplit(url)
+        right = urlsplit(base_url)
+    except ValueError:
+        return False
+    return (
+        left.scheme.casefold(),
+        (left.hostname or "").casefold(),
+        left.path.rstrip("/") or "/",
+    ) == (
+        right.scheme.casefold(),
+        (right.hostname or "").casefold(),
+        right.path.rstrip("/") or "/",
+    )
+
+
+def _greenhouse_token_from_candidate(raw: str, base_url: str, *, ignore_same_document: bool = False) -> str:
     absolute = _absolute_url(raw, base_url)
     if not absolute:
+        return ""
+    if ignore_same_document and _same_document(absolute, base_url):
         return ""
     token = greenhouse_known_board_token(absolute)
     if not token:
@@ -198,7 +217,11 @@ def greenhouse_tokens_in_text(text: str, base_url: str = "") -> set[str]:
         for attribute in ("href", "src", "data-src"):
             if _skip_board_scan(tag, attribute):
                 continue
-            token = _greenhouse_token_from_candidate(tag.get(attribute), document_base)
+            token = _greenhouse_token_from_candidate(
+                tag.get(attribute),
+                document_base,
+                ignore_same_document=True,
+            )
             if token:
                 tokens.add(token)
     scan_text = re.sub(r"<base\b[^>]*>", "", text or "", flags=re.I)

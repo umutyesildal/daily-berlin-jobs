@@ -217,6 +217,34 @@ class CatalogVerificationTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
 
+    def test_fragment_and_current_document_links_do_not_inherit_the_base_board(self):
+        html = (
+            '<base href="https://boards.greenhouse.io/acme/">'
+            '<a href="#jobs">Jobs</a>'
+            '<a href="./">Home</a>'
+            '<a href="?ref=nav">Nav</a>'
+        )
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/jobs", html),
+        ):
+            ok, canonical, detail = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/jobs"
+            )
+        self.assertFalse(ok)
+        self.assertEqual(canonical, "")
+        self.assertIn("not linked", detail)
+
+    def test_fragment_link_does_not_hide_a_relative_greenhouse_embed(self):
+        html = (
+            '<base href="https://boards.greenhouse.io/">'
+            '<a href="#jobs">Jobs</a>'
+            '<iframe src="/embed/job_board?for=acme"></iframe>'
+        )
+        tokens = catalog.greenhouse_tokens_in_text(html, "https://careers.acme.example/jobs")
+        self.assertEqual(tokens, {"acme"})
+
     def test_greenhouse_base_href_alone_is_not_a_board_link(self):
         html = '<base href="https://boards.greenhouse.io/acme"><p>Jobs in Berlin</p>'
         tokens = catalog.greenhouse_tokens_in_text(html, "https://careers.acme.example/jobs")
