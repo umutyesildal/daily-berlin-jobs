@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import re
 import signal
 import socket
 import sys
@@ -26,6 +27,10 @@ from daily_jobs.company_catalog import (
     verify_suggestion,
 )
 from daily_jobs.postgres_storage import PostgresJobStorage
+from daily_jobs.scrapers.done.greenhouse_scraper import (
+    canonical_greenhouse_board_url,
+    greenhouse_known_board_token,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +53,114 @@ def load_rows(source: str, input_type: str) -> list[dict]:
     if input_type == "yaml":
         return load_yaml_rows(path)
     return pd.read_csv(path, low_memory=False, dtype=str).fillna("").to_dict(orient="records")
+
+
+_GREENHOUSE_URL = re.compile(
+    r"""(?ix)
+    (?:https?:)?//
+    (?:
+        (?:boards|job-boards)(?:\.[a-z0-9-]+)?\.greenhouse\.io/[^\s"'<>]+
+        | boards-api\.greenhouse\.io/v1/boards/[A-Za-z0-9_-]+
+        | boards\.greenhouse\.io/embed/job_board(?:/js)?\?[^\s"'<>]*
+    )
+    """
+)
+_MAX_CAREERS_PAGE_BYTES = 1_000_000
+
+
+def _public_addresses(hostname: str) -> set:
+    return {
+        ipaddress.ip_address(item[4][0])
+        for item in socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+    }
+
+
+def fetch_public_url(url: str, *, read_body: bool = False) -> tuple[bool, str, str, str]:
+    """Fetch a public URL, following redirects without leaving public addresses."""
+    try:
+        current = url
+        for _ in range(6):
+            hostname = urlsplit(current).hostname
+            scheme = urlsplit(current).scheme.casefold()
+            if scheme not in {"http", "https"} or not hostname:
+                return False, "URL has no hostname", current, ""
+            addresses = _public_addresses(hostname)
+            if not addresses or any(not address.is_global for address in addresses):
+                return False, f"{current} resolves to a private or non-public address", current, ""
+            response = requests.get(
+                current,
+                timeout=15,
+                allow_redirects=False,
+                headers={"User-Agent": "daily-berlin-jobs-catalog-audit/1.0"},
+                stream=True,
+            )
+            if response.is_redirect or response.is_permanent_redirect:
+                target = response.headers.get("location", "")
+                response.close()
+                if not target:
+                    return False, f"{current} returned a redirect without a location", current, ""
+                current = urljoin(current, target)
+                continue
+            ok = response.status_code < 400
+            detail = f"{current} returned HTTP {response.status_code}"
+            body = ""
+            if ok and read_body:
+                chunks = []
+                size = 0
+                for chunk in response.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > _MAX_CAREERS_PAGE_BYTES:
+                        response.close()
+                        return False, f"{current} exceeded the careers page size limit", current, ""
+                    chunks.append(chunk)
+                body = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+            response.close()
+            return ok, detail, current, body
+        return False, f"{url} exceeded the redirect limit", current, ""
+    except requests.RequestException as exc:
+        return False, f"{url} could not be reached: {exc.__class__.__name__}", url, ""
+    except (socket.gaierror, ValueError):
+        return False, f"{url} hostname could not be resolved", url, ""
+
+
+def greenhouse_tokens_in_text(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for match in _GREENHOUSE_URL.finditer(text or ""):
+        raw = match.group(0)
+        if raw.startswith("//"):
+            raw = "https:" + raw
+        token = greenhouse_known_board_token(raw.rstrip(").,];"))
+        if token:
+            tokens.add(token)
+    for match in re.finditer(
+        r"embed/job_board(?:/js)?\?[^\"'\s<>]*\bfor=([A-Za-z0-9_-]+)",
+        text or "",
+        re.I,
+    ):
+        tokens.add(match.group(1))
+    return tokens
+
+
+def resolve_greenhouse_career_page(url: str) -> tuple[bool, str, str]:
+    """Link a careers URL to one Greenhouse board and return its canonical URL."""
+    known = greenhouse_known_board_token(url)
+    if known:
+        return True, canonical_greenhouse_board_url(known), f"Recognized Greenhouse board {known}"
+    ok, detail, final_url, body = fetch_public_url(url, read_body=True)
+    if not ok:
+        return False, "", detail
+    redirected = greenhouse_known_board_token(final_url)
+    if redirected:
+        return True, canonical_greenhouse_board_url(redirected), detail
+    tokens = greenhouse_tokens_in_text(body)
+    if len(tokens) == 1:
+        token = next(iter(tokens))
+        return True, canonical_greenhouse_board_url(token), f"Careers page links to Greenhouse board {token}"
+    if len(tokens) > 1:
+        return False, "", "Careers page links to multiple Greenhouse boards"
+    return False, "", "Custom careers URL is not linked to a Greenhouse board"
 
 
 def check_url(url: str) -> tuple[bool, str]:
@@ -143,6 +256,7 @@ def verification_from_event(args) -> tuple[dict, dict, object]:
         AtsCatalog.load(ATS_PATH),
         url_checker=check_url if args.check_urls else None,
         scraper_smoke=smoke_scraper if args.smoke_test else None,
+        career_resolver=resolve_greenhouse_career_page if (args.check_urls or args.smoke_test) else None,
     )
     return issue, suggestion, verification
 
@@ -230,11 +344,29 @@ def verify_issue_command(args) -> int:
 
 
 def approve_issue_command(args) -> int:
-    issue, suggestion, verification = verification_from_event(args)
-    if verification.status != "verified":
-        print(json.dumps(verification.to_dict(), indent=2), file=sys.stderr)
-        raise RuntimeError("Suggestion must pass verification before approval")
-    normalized = {**suggestion, **verification.normalized}
+    issue, suggestion = read_issue_event(Path(args.event))
+    if args.result:
+        payload = json.loads(Path(args.result).read_text(encoding="utf-8"))
+        if int(payload.get("issue") or 0) != int(issue["number"]):
+            raise RuntimeError("Verification result does not match the issue event")
+        if payload.get("status") != "verified":
+            print(json.dumps(payload, indent=2), file=sys.stderr)
+            raise RuntimeError("Suggestion must pass verification before approval")
+        verified = payload.get("normalized") or {}
+        normalized = {
+            **suggestion,
+            **{
+                key: verified[key]
+                for key in ("name", "website", "career_page", "ats", "berlin_evidence")
+                if key in verified
+            },
+        }
+    else:
+        _, _, verification = verification_from_event(args)
+        if verification.status != "verified":
+            print(json.dumps(verification.to_dict(), indent=2), file=sys.stderr)
+            raise RuntimeError("Suggestion must pass verification before approval")
+        normalized = {**suggestion, **verification.normalized}
     submitted_at = datetime.fromisoformat(issue["created_at"].replace("Z", "+00:00"))
     storage = PostgresJobStorage()
     storage.migrate()
@@ -319,6 +451,7 @@ def build_parser() -> argparse.ArgumentParser:
         item.add_argument("--smoke-test", action="store_true")
         if command == "approve-issue":
             item.add_argument("--actor", required=True)
+            item.add_argument("--result")
         item.set_defaults(handler=handler)
 
     decision = subparsers.add_parser("record-decision")

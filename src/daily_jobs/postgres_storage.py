@@ -414,6 +414,15 @@ class PostgresJobStorage:
             duplicate = cursor.fetchone()
             if duplicate and duplicate[0] != source_issue:
                 raise ValueError("Company domain or careers URL is already approved")
+            cursor.execute(
+                """
+                SELECT name, career_page
+                FROM company_suggestions
+                WHERE source_issue = %s AND verified_at IS NOT NULL
+                """,
+                (source_issue,),
+            )
+            previous = cursor.fetchone()
         dataframe = pd.DataFrame(
             [
                 {
@@ -427,6 +436,14 @@ class PostgresJobStorage:
             ]
         )
         self.upsert_companies(dataframe)
+        if previous:
+            self._retire_replaced_approval(
+                previous_name=previous[0] or "",
+                previous_career_page=previous[1] or "",
+                name=suggestion.get("name", ""),
+                career_page=suggestion.get("career_page", ""),
+                source_issue=source_issue,
+            )
         return self.record_company_suggestion(
             suggestion,
             source_issue=source_issue,
@@ -435,6 +452,66 @@ class PostgresJobStorage:
             actor=actor,
             submitted_at=submitted_at,
         )
+
+    def _retire_replaced_approval(
+        self,
+        *,
+        previous_name: str,
+        previous_career_page: str,
+        name: str,
+        career_page: str,
+        source_issue: int,
+    ) -> None:
+        if previous_name == name and previous_career_page == career_page:
+            return
+        with self.connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT 1
+                FROM company_suggestions
+                WHERE status = 'approved'
+                  AND source_issue <> %s
+                  AND name = %s
+                LIMIT 1
+                """,
+                (source_issue, previous_name),
+            )
+            if cursor.fetchone():
+                return
+            cursor.execute(
+                "SELECT id FROM companies WHERE name = %s",
+                (previous_name,),
+            )
+            company = cursor.fetchone()
+            if not company:
+                return
+            if previous_name != name:
+                cursor.execute(
+                    """
+                    UPDATE career_sources
+                    SET active = false, updated_at = now()
+                    WHERE company_id = %s
+                    """,
+                    (company[0],),
+                )
+                cursor.execute(
+                    """
+                    UPDATE companies
+                    SET active = false, updated_at = now()
+                    WHERE id = %s
+                    """,
+                    (company[0],),
+                )
+                return
+            if previous_career_page and previous_career_page != career_page:
+                cursor.execute(
+                    """
+                    UPDATE career_sources
+                    SET active = false, updated_at = now()
+                    WHERE company_id = %s AND career_page = %s
+                    """,
+                    (company[0], previous_career_page),
+                )
 
     def disable_company_suggestion(
         self,
@@ -471,7 +548,7 @@ class PostgresJobStorage:
                     """
                     SELECT id
                     FROM companies
-                    WHERE lower(name) = lower(%s)
+                    WHERE name = %s
                     """,
                     (recorded["name"],),
                 )
@@ -482,7 +559,7 @@ class PostgresJobStorage:
                         UPDATE career_sources
                         SET active = false, updated_at = now()
                         WHERE company_id = %s
-                          AND lower(career_page) = lower(%s)
+                          AND career_page = %s
                         """,
                         (company[0], recorded["career_page"]),
                     )

@@ -23,24 +23,42 @@ def _is_greenhouse_board_host(host: str) -> bool:
     )
 
 
-def greenhouse_board_token(url: str) -> str:
-    """Return the Greenhouse board identifier from a board, embed, or API URL."""
+def greenhouse_known_board_token(url: str) -> str:
+    """Return a board token only from a recognized Greenhouse host, embed, or API URL."""
     parts = urlsplit(str(url or ''))
     host = (parts.hostname or '').casefold()
     path = [segment for segment in parts.path.split('/') if segment]
     query = parse_qs(parts.query)
     if path[:2] == ['embed', 'job_board']:
-        return (query.get('for') or [''])[0].strip()
+        token = (query.get('for') or [''])[0].strip()
+        return token if _BOARD_TOKEN.fullmatch(token) else ''
     if host == 'boards-api.greenhouse.io' and len(path) >= 3 and path[:2] == ['v1', 'boards']:
-        return path[2]
+        token = path[2]
+        return token if _BOARD_TOKEN.fullmatch(token) else ''
     if _is_greenhouse_board_host(host) and path and path[0].casefold() != 'embed':
-        return path[0]
+        token = path[0]
+        return token if _BOARD_TOKEN.fullmatch(token) else ''
+    return ''
+
+
+def greenhouse_board_token(url: str) -> str:
+    """Return the Greenhouse board identifier from a board, embed, API, or custom URL."""
+    known = greenhouse_known_board_token(url)
+    if known:
+        return known
+    parts = urlsplit(str(url or ''))
+    host = (parts.hostname or '').casefold()
+    path = [segment for segment in parts.path.split('/') if segment]
     if host.endswith('.greenhouse.io') or host == 'greenhouse.io' or not path:
         return ''
     candidate = path[-1]
     if _BOARD_TOKEN.fullmatch(candidate) and candidate.casefold() not in _NON_TOKEN_SEGMENTS:
         return candidate
     return ''
+
+
+def canonical_greenhouse_board_url(token: str) -> str:
+    return f'https://boards.greenhouse.io/{token}'
 
 
 def _office_berlin_location(office: dict) -> str:

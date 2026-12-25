@@ -113,6 +113,8 @@ class DisableCompanySuggestionTests(unittest.TestCase):
         self.assertNotIn("https://boards.greenhouse.io/unrelated", str(cursor.execute.call_args_list))
         self.assertIn("UPDATE career_sources", executed)
         self.assertIn("company_id = %s", executed)
+        self.assertIn("WHERE name = %s", executed)
+        self.assertNotIn("lower(name)", executed)
         self.assertNotIn("RETURNING company_id", executed)
         self.assertEqual(record.call_args.args[0]["career_page"], "https://boards.greenhouse.io/approved")
         self.assertEqual(record.call_args.args[0]["name"], "Approved Co")

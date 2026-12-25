@@ -357,6 +357,7 @@ def verify_suggestion(
     *,
     url_checker=None,
     scraper_smoke=None,
+    career_resolver=None,
 ) -> SuggestionVerification:
     findings: list[AuditFinding] = []
     normalized = {"name": normalize_name(suggestion.get("name"))}
@@ -384,6 +385,28 @@ def verify_suggestion(
             )
         )
 
+    if url_checker:
+        for field_name in ("website", "career_page", "berlin_evidence"):
+            value = normalized.get(field_name)
+            if not value:
+                continue
+            ok, detail = url_checker(value)
+            if not ok:
+                findings.append(AuditFinding(f"unreachable_{field_name}", "error", detail))
+
+    url_failed = any(finding.code.startswith("unreachable_") for finding in findings)
+    if (
+        career_resolver
+        and not url_failed
+        and normalized["ats"] == "greenhouse"
+        and normalized["career_page"]
+    ):
+        ok, canonical, detail = career_resolver(normalized["career_page"])
+        if not ok:
+            findings.append(AuditFinding("unresolved_greenhouse_board", "error", detail))
+        elif canonical:
+            normalized["career_page"] = canonical
+
     existing_report = audit_companies(existing_rows, ats_catalog)
     website_domain = normalized_domain(normalized["website"]) if normalized["website"] else ""
     career_page = normalized["career_page"]
@@ -405,16 +428,10 @@ def verify_suggestion(
                 )
             )
 
-    if url_checker:
-        for field_name in ("website", "career_page", "berlin_evidence"):
-            value = normalized.get(field_name)
-            if not value:
-                continue
-            ok, detail = url_checker(value)
-            if not ok:
-                findings.append(AuditFinding(f"unreachable_{field_name}", "error", detail))
-
-    url_failed = any(finding.code.startswith("unreachable_") for finding in findings)
+    url_failed = any(
+        finding.code.startswith("unreachable_") or finding.code == "unresolved_greenhouse_board"
+        for finding in findings
+    )
     if scraper_smoke and not url_failed and normalized["ats"] and normalized["career_page"]:
         ok, detail = scraper_smoke(
             normalized["name"], normalized["career_page"], normalized["ats"]

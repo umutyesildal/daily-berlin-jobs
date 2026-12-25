@@ -124,7 +124,18 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install --disable-pip-version-check -r requirements.txt
-      # Same immutable issue event as the verification job. No scraper or URL checks here.
+      # Repeat credential-free verification so approval stores the board that was checked.
+      - name: Re-verify suggestion
+        run: |
+          set +e
+          python scripts/catalog.py verify-issue \
+            --event "$GITHUB_EVENT_PATH" \
+            --check-urls \
+            --smoke-test > suggestion-result.json
+          result=$?
+          set -e
+          jq -e '.status == "verified"' suggestion-result.json >/dev/null
+          exit "$result"
       - name: Sync verified company
         env:
           DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
@@ -132,7 +143,8 @@ jobs:
           test -n "$DATABASE_URL"
           python scripts/catalog.py approve-issue \
             --event "$GITHUB_EVENT_PATH" \
-            --actor "$GITHUB_ACTOR"
+            --actor "$GITHUB_ACTOR" \
+            --result suggestion-result.json
       - name: Record approval on the suggestion
         env:
           GH_TOKEN: ${{ github.token }}

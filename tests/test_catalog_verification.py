@@ -5,8 +5,11 @@ from unittest.mock import Mock, patch
 import requests
 import yaml
 
-from daily_jobs.company_catalog import SuggestionVerification
-from daily_jobs.scrapers.done.greenhouse_scraper import greenhouse_board_token
+from daily_jobs.company_catalog import AtsCatalog, SuggestionVerification, verify_suggestion
+from daily_jobs.scrapers.done.greenhouse_scraper import (
+    greenhouse_board_token,
+    greenhouse_known_board_token,
+)
 from scripts import catalog
 
 
@@ -70,6 +73,85 @@ class CatalogVerificationTests(unittest.TestCase):
             greenhouse_board_token("https://careers.example.com/example"),
             "example",
         )
+        self.assertEqual(
+            greenhouse_known_board_token("https://careers.example.com/example"),
+            "",
+        )
+
+    def test_custom_careers_url_uses_the_linked_board_not_the_path_suffix(self):
+        suggestion = {
+            "name": "Acme",
+            "website": "https://acme.example",
+            "career_page": "https://careers.acme.example/berlin",
+            "ats": "greenhouse",
+            "berlin_evidence": "https://acme.example/berlin",
+        }
+        catalog_ats = AtsCatalog.load(Path(__file__).resolve().parents[1] / "catalog" / "ats.yaml")
+
+        def resolve(url):
+            self.assertEqual(url, "https://careers.acme.example/berlin")
+            return True, "https://boards.greenhouse.io/acme", "linked"
+
+        smoked = []
+
+        def smoke(company, career_page, ats):
+            smoked.append(career_page)
+            return True, "ok"
+
+        result = verify_suggestion(
+            suggestion,
+            [],
+            catalog_ats,
+            url_checker=lambda url: (True, "ok"),
+            scraper_smoke=smoke,
+            career_resolver=resolve,
+        )
+        self.assertEqual(result.status, "verified")
+        self.assertEqual(result.normalized["career_page"], "https://boards.greenhouse.io/acme")
+        self.assertEqual(smoked, ["https://boards.greenhouse.io/acme"])
+
+    def test_custom_suffix_alone_does_not_verify_an_unrelated_board(self):
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "https://careers.acme.example/berlin returned HTTP 200", "https://careers.acme.example/berlin", "<html>Jobs in Berlin</html>"),
+        ):
+            ok, canonical, detail = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/berlin"
+            )
+        self.assertFalse(ok)
+        self.assertEqual(canonical, "")
+        self.assertIn("not linked", detail)
+
+    def test_custom_careers_redirect_resolves_the_destination_board(self):
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(
+                True,
+                "https://boards.greenhouse.io/acme returned HTTP 200",
+                "https://boards.greenhouse.io/acme",
+                "",
+            ),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/berlin"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+
+    def test_custom_careers_page_embed_resolves_the_linked_board(self):
+        html = '<script src="https://boards.greenhouse.io/embed/job_board/js?for=acme"></script>'
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/berlin", html),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/berlin"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
 
     def test_greenhouse_embed_url_uses_the_for_board_identifier(self):
         with patch("requests.Session.get") as get:
@@ -90,5 +172,12 @@ class CatalogVerificationTests(unittest.TestCase):
         approval = jobs["approve"]
         self.assertEqual(approval["needs"], "verify")
         self.assertIn("needs.verify.outputs.status == 'verified'", approval["if"])
-        self.assertNotIn("--check-urls", str(approval))
-        self.assertNotIn("--smoke-test", str(approval))
+        named = {step.get("name"): step for step in approval["steps"]}
+        reverify, sync = named["Re-verify suggestion"], named["Sync verified company"]
+        self.assertIn("--check-urls", str(reverify))
+        self.assertIn("--smoke-test", str(reverify))
+        self.assertNotIn("DATABASE_URL", str(reverify))
+        self.assertIn("DATABASE_URL", str(sync))
+        self.assertIn("--result suggestion-result.json", str(sync))
+        self.assertNotIn("--check-urls", str(sync))
+        self.assertNotIn("--smoke-test", str(sync))
