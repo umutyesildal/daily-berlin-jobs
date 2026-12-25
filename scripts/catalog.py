@@ -144,11 +144,43 @@ def _absolute_url(raw: str, base_url: str) -> str:
         return ""
 
 
+_RESOURCE_LINK_RELS = {
+    "stylesheet",
+    "icon",
+    "shortcut",
+    "apple-touch-icon",
+    "preload",
+    "modulepreload",
+    "prefetch",
+    "dns-prefetch",
+    "preconnect",
+    "manifest",
+}
+_RESOURCE_TAGS = {"img", "source", "video", "audio", "track", "image"}
+
+
 def _greenhouse_token_from_candidate(raw: str, base_url: str) -> str:
     absolute = _absolute_url(raw, base_url)
     if not absolute:
         return ""
-    return greenhouse_known_board_token(absolute)
+    token = greenhouse_known_board_token(absolute)
+    if not token:
+        return ""
+    path = urlsplit(absolute).path
+    last_segment = path.rsplit("/", 1)[-1]
+    if "." in last_segment:
+        return ""
+    return token
+
+
+def _skip_board_scan(tag, attribute: str) -> bool:
+    if tag.name in _RESOURCE_TAGS:
+        return True
+    if tag.name == "link" and attribute == "href":
+        rel = tag.get("rel") or []
+        rels = {part.casefold() for part in rel} if isinstance(rel, list) else {str(rel).casefold()}
+        return bool(rels & _RESOURCE_LINK_RELS)
+    return False
 
 
 def greenhouse_tokens_in_text(text: str, base_url: str = "") -> set[str]:
@@ -164,6 +196,8 @@ def greenhouse_tokens_in_text(text: str, base_url: str = "") -> set[str]:
         if tag.name == "base":
             continue
         for attribute in ("href", "src", "data-src"):
+            if _skip_board_scan(tag, attribute):
+                continue
             token = _greenhouse_token_from_candidate(tag.get(attribute), document_base)
             if token:
                 tokens.add(token)

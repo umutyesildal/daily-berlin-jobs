@@ -199,6 +199,24 @@ class CatalogVerificationTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
 
+    def test_greenhouse_base_href_ignores_relative_stylesheets(self):
+        html = (
+            '<base href="https://boards.greenhouse.io/">'
+            '<link rel="stylesheet" href="/assets/careers.css">'
+            '<script src="/assets/app.js"></script>'
+            '<iframe src="/embed/job_board?for=acme"></iframe>'
+        )
+        with patch.object(
+            catalog,
+            "fetch_public_url",
+            return_value=(True, "ok", "https://careers.acme.example/jobs", html),
+        ):
+            ok, canonical, _ = catalog.resolve_greenhouse_career_page(
+                "https://careers.acme.example/jobs"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "https://boards.greenhouse.io/acme")
+
     def test_greenhouse_base_href_alone_is_not_a_board_link(self):
         html = '<base href="https://boards.greenhouse.io/acme"><p>Jobs in Berlin</p>'
         tokens = catalog.greenhouse_tokens_in_text(html, "https://careers.acme.example/jobs")
