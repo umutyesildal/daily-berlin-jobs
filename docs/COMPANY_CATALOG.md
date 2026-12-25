@@ -134,9 +134,10 @@ idempotently, and records the source issue, actor, and timestamps in
 `company_suggestions` and `company_suggestion_events`.
 
 Adding `company-status:rejected` records a rejected decision. Adding
-`company-status:disabled` records the decision and deactivates the matching
-company and career source. Disabling a source does not delete its historical
-jobs.
+`company-status:disabled` records the decision and, if that issue was previously
+approved, deactivates the stored company and career source from that approval.
+Later edits to the issue body do not change which production source is disabled.
+Disabling a source does not delete its historical jobs.
 
 ## Guardrails
 

@@ -319,11 +319,36 @@ class PostgresJobStorage:
                           NULLIF(%s, ''), NULLIF(%s, ''))
                 ON CONFLICT (source_issue) DO UPDATE SET
                     source_url = EXCLUDED.source_url,
-                    name = EXCLUDED.name,
-                    website = EXCLUDED.website,
-                    career_page = EXCLUDED.career_page,
-                    ats_label = EXCLUDED.ats_label,
-                    berlin_evidence = EXCLUDED.berlin_evidence,
+                    name = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.name
+                        ELSE EXCLUDED.name
+                    END,
+                    website = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.website
+                        ELSE EXCLUDED.website
+                    END,
+                    career_page = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.career_page
+                        ELSE EXCLUDED.career_page
+                    END,
+                    ats_label = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.ats_label
+                        ELSE EXCLUDED.ats_label
+                    END,
+                    berlin_evidence = CASE
+                        WHEN company_suggestions.verified_at IS NOT NULL
+                             AND EXCLUDED.status <> 'approved'
+                        THEN company_suggestions.berlin_evidence
+                        ELSE EXCLUDED.berlin_evidence
+                    END,
                     status = EXCLUDED.status,
                     verified_at = COALESCE(EXCLUDED.verified_at, company_suggestions.verified_at),
                     decided_at = COALESCE(EXCLUDED.decided_at, company_suggestions.decided_at),
@@ -422,25 +447,56 @@ class PostgresJobStorage:
         submitted_at: Optional[datetime] = None,
         findings: Optional[list[dict]] = None,
     ) -> int:
+        recorded = suggestion
         with self.connect() as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                UPDATE career_sources
-                SET active = false, updated_at = now()
-                WHERE lower(career_page) = lower(%s)
+                SELECT name, website, career_page, ats_label, berlin_evidence, notes, verified_at
+                FROM company_suggestions
+                WHERE source_issue = %s
                 """,
-                (suggestion.get("career_page", ""),),
+                (source_issue,),
             )
-            cursor.execute(
-                """
-                UPDATE companies
-                SET active = false, updated_at = now()
-                WHERE lower(name) = lower(%s)
-                """,
-                (suggestion.get("name", ""),),
-            )
+            stored = cursor.fetchone()
+            if stored and stored[6] is not None:
+                recorded = {
+                    "name": stored[0] or "",
+                    "website": stored[1] or "",
+                    "career_page": stored[2] or "",
+                    "ats": stored[3] or "",
+                    "berlin_evidence": stored[4] or "",
+                    "notes": stored[5] or suggestion.get("notes", ""),
+                }
+                cursor.execute(
+                    """
+                    UPDATE career_sources
+                    SET active = false, updated_at = now()
+                    WHERE lower(career_page) = lower(%s)
+                    RETURNING company_id
+                    """,
+                    (recorded["career_page"],),
+                )
+                company_ids = [row[0] for row in cursor.fetchall()]
+                if company_ids:
+                    cursor.execute(
+                        """
+                        UPDATE companies
+                        SET active = false, updated_at = now()
+                        WHERE id = ANY(%s)
+                        """,
+                        (company_ids,),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        UPDATE companies
+                        SET active = false, updated_at = now()
+                        WHERE lower(name) = lower(%s)
+                        """,
+                        (recorded["name"],),
+                    )
         return self.record_company_suggestion(
-            suggestion,
+            recorded,
             source_issue=source_issue,
             source_url=source_url,
             status=status,

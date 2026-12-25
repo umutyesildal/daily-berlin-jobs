@@ -6,9 +6,32 @@ Scrapes job listings from Greenhouse API
 import requests
 import logging
 from typing import List, Dict
+from urllib.parse import parse_qs, urlsplit
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
+
+_GREENHOUSE_BOARD_HOSTS = {
+    'boards.greenhouse.io',
+    'job-boards.greenhouse.io',
+    'boards.eu.greenhouse.io',
+    'job-boards.eu.greenhouse.io',
+}
+
+
+def greenhouse_board_token(url: str) -> str:
+    """Return the Greenhouse board identifier from a board, embed, or API URL."""
+    parts = urlsplit(str(url or ''))
+    host = (parts.hostname or '').casefold()
+    path = [segment for segment in parts.path.split('/') if segment]
+    query = parse_qs(parts.query)
+    if path[:2] == ['embed', 'job_board']:
+        return (query.get('for') or [''])[0].strip()
+    if host == 'boards-api.greenhouse.io' and len(path) >= 3 and path[:2] == ['v1', 'boards']:
+        return path[2]
+    if host in _GREENHOUSE_BOARD_HOSTS and path and path[0].casefold() != 'embed':
+        return path[0]
+    return ''
 
 
 def _office_berlin_location(office: dict) -> str:
@@ -53,9 +76,9 @@ class GreenhouseScraper:
             if 'boards-api.greenhouse.io' in url:
                 api_url = url
             else:
-                # Extract company slug from URL (e.g., "cultureamp" from https://boards.greenhouse.io/cultureamp)
-                company_slug = url.rstrip('/').split('/')[-1]
-                # Construct API URL
+                company_slug = greenhouse_board_token(url)
+                if not company_slug:
+                    raise ValueError("Could not resolve Greenhouse board identifier")
                 api_url = f"https://boards-api.greenhouse.io/v1/boards/{company_slug}/jobs?content=true"
             
             response = self.session.get(api_url, timeout=15)

@@ -6,6 +6,7 @@ import requests
 import yaml
 
 from daily_jobs.company_catalog import SuggestionVerification
+from daily_jobs.scrapers.done.greenhouse_scraper import greenhouse_board_token
 from scripts import catalog
 
 
@@ -39,6 +40,35 @@ class CatalogVerificationTests(unittest.TestCase):
         ), patch.object(catalog, "verification_from_event", return_value=(issue, {}, verification)), patch("builtins.print"):
             self.assertEqual(catalog.verify_issue_command(None), 1)
         self.assertEqual(verification.status, "needs_info")
+
+    def test_greenhouse_board_token_reads_embed_and_job_board_urls(self):
+        self.assertEqual(
+            greenhouse_board_token("https://boards.greenhouse.io/embed/job_board?for=example"),
+            "example",
+        )
+        self.assertEqual(
+            greenhouse_board_token("https://boards.greenhouse.io/embed/job_board/js?for=example"),
+            "example",
+        )
+        self.assertEqual(
+            greenhouse_board_token("https://job-boards.eu.greenhouse.io/eu-example/jobs/1"),
+            "eu-example",
+        )
+        self.assertEqual(
+            greenhouse_board_token("https://boards.greenhouse.io/cultureamp"),
+            "cultureamp",
+        )
+
+    def test_greenhouse_embed_url_uses_the_for_board_identifier(self):
+        with patch("requests.Session.get") as get:
+            get.return_value.json.return_value = {"jobs": []}
+            ok, _ = catalog.smoke_scraper(
+                "Example",
+                "https://boards.greenhouse.io/embed/job_board?for=example",
+                "greenhouse",
+            )
+        self.assertTrue(ok)
+        self.assertIn("/v1/boards/example/jobs", get.call_args[0][0])
 
     def test_database_sync_requires_a_separate_verified_job(self):
         path = Path(__file__).resolve().parents[1] / ".github/workflows/company-suggestions.yml"
